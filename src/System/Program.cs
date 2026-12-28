@@ -1,115 +1,65 @@
-using System;
-using System.IO;
-using System.Threading;
-using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using LiteMonitor.src.Core;
 using LiteMonitor.src.UI;
 
-namespace LiteMonitor
+// All direct native calls in this assembly target Windows or the installed display driver.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
+namespace LiteMonitor;
+
+internal static class Program
 {
-    internal static class Program
+    internal static readonly Icon AppIcon = new(typeof(Program), "app.ico");
+
+    // Separate portable copies must not wake each other's windows or change
+    // each other's scheduled startup task.
+    private static readonly string InstanceKey = @"Local\LiteMonitor_Show_" + Convert.ToHexString(
+        SHA256.HashData(Encoding.UTF8.GetBytes(AppContext.BaseDirectory.ToUpperInvariant())))[..24];
+
+    [STAThread]
+    private static void Main()
     {
-        private static Mutex? _mutex = null;
-
-        [STAThread]
-        static void Main()
+        // A borderless tool window may not receive HWND_BROADCAST. An auto-reset
+        // event both owns the instance and retains an early activation until Shown.
+        using var activation = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceKey, out bool first);
+        if (!first)
         {
-            bool createNew;
-            string mutexName = "Global\\LiteMonitor_SingleInstance_Mutex_UniqueKey";
-
-            try
-            {
-                string? exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-                if (!string.IsNullOrEmpty(exePath))
-                {
-                    string? appFolderPath = Path.GetDirectoryName(exePath);
-                    string? sanitizedPath = appFolderPath?.ToLower()
-                                                        .Replace('\\', '_')
-                                                        .Replace(':', '_')
-                                                        .Replace('/', '_')
-                                                        .Replace(' ', '_');
-
-                    mutexName = $"Global\\LiteMonitor_SingleInstance_{sanitizedPath}_Mutex";
-                }
-
-                _mutex = new Mutex(true, mutexName, out createNew);
-            }
-            catch
-            {
-                _mutex = new Mutex(true, mutexName, out createNew);
-            }
-
-            if (!createNew)
-            {
-                int showMsg = FloatBarForm.WM_SHOW_ME;
-                if (showMsg != 0)
-                {
-                    FloatBarForm.PostMessage((IntPtr)0xffff, (uint)showMsg, IntPtr.Zero, IntPtr.Zero);
-                }
-                return;
-            }
-
-            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += Application_ThreadException;
-            AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
-
-            try
-            {
-                ApplicationConfiguration.Initialize();
-                using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero))
-                {
-                    UIUtils.ScaleFactor = g.DpiX / 96f;
-                }
-                TrafficLogger.Load();
-                System.Threading.Tasks.Task.Run(LiteMonitor.src.SystemServices.AutoStart.RepairStalePath);
-                Application.Run(new FloatBarForm());
-            }
-            catch (Exception ex)
-            {
-                LogCrash(ex, "Main_Catch");
-            }
-            finally
-            {
-                try { TrafficLogger.Save(); } catch { }
-                if (_mutex != null)
-                {
-                    try { _mutex.ReleaseMutex(); } catch { }
-                }
-            }
+            activation.Set();
+            return;
         }
 
-        static void Application_ThreadException(object sender, ThreadExceptionEventArgs e)
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => LogCrash(e.Exception, "UI");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogCrash(e.ExceptionObject as Exception, "Worker");
+        try
         {
-            LogCrash(e.Exception, "UI_Thread");
+            ApplicationConfiguration.Initialize();
+            TrafficLogger.Current.Load();
+            using var island = new FloatBarForm();
+            RegisteredWaitHandle? wait = null;
+            island.Shown += (_, _) => wait ??= ThreadPool.RegisterWaitForSingleObject(activation,
+                static (state, _) => ((FloatBarForm)state!).RequestActivation(), island, Timeout.Infinite, false);
+            try { Application.Run(island); }
+            finally { wait?.Unregister(null); }
         }
+        catch (Exception ex) { LogCrash(ex, "Startup"); }
+        finally { TrafficLogger.Current.Save(); }
+    }
 
-        static void CurrentDomain_UnhandledException(object sender, UnhandledExceptionEventArgs e)
+    private static int _reporting;
+    private static void LogCrash(Exception? ex, string source)
+    {
+        if (ex == null || Interlocked.Exchange(ref _reporting, 1) != 0) return;
+        try
         {
-            LogCrash(e.ExceptionObject as Exception, "Background_Thread");
+            string path = Path.Combine(AppContext.BaseDirectory, "LiteMonitor_Error.log");
+            File.AppendAllText(path, $"[{DateTime.Now:O}] {source} {ex}\n");
+            MessageBox.Show($"发生异常，详情已记录到 {path}\n\n{ex.Message}", "LiteMonitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
-
-        static void LogCrash(Exception? ex, string source)
-        {
-            if (ex == null) return;
-
-            try
-            {
-                string logPath = Path.Combine(AppContext.BaseDirectory, "LiteMonitor_Error.log");
-                string errorMsg = "==================================================\n" +
-                                  $"[Time]: {DateTime.Now}\n" +
-                                  $"[Source]: {source}\n" +
-                                  $"[Message]: {ex.Message}\n" +
-                                  $"[Stack]:\n{ex.StackTrace}\n" +
-                                  "==================================================\n\n";
-
-                File.AppendAllText(logPath, errorMsg);
-                MessageBox.Show($"程序发生异常已记录到日志: {logPath}\n\n原因: {ex.Message}", 
-                                "LiteMonitor 错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            catch 
-            {
-            }
-        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        finally { Volatile.Write(ref _reporting, 0); }
     }
 }
-

@@ -1,581 +1,330 @@
-﻿using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using LibreHardwareMonitor.Hardware;
-using LiteMonitor.src.Core;
-using Debug = System.Diagnostics.Debug;
+using LibreHardwareMonitor.PawnIo;
 
-namespace LiteMonitor.src.SystemServices
+namespace LiteMonitor.src.SystemServices;
+
+internal sealed record SensorFrame(SamplingPlan Plan, long Finished, Dictionary<string, float?> Values,
+    SensorStatus Status, double DurationMs);
+
+/// <summary>
+/// Exclusive owner of the LHM hardware graph. Work is paced by elapsed time,
+/// not a modulo of the wall clock (which ran a slow scan ten times at 100 ms).
+/// </summary>
+internal sealed class HardwareValueProvider : IDisposable
 {
-    public class HardwareValueProvider : IDisposable
+    private readonly Computer _computer = new();
+    private readonly SensorMap _map = new();
+    private readonly DiskManager _disk = new();
+    private readonly FirmwareSensors _firmware = new();
+    private readonly Dictionary<string, float?> _values = new();
+    private Dictionary<string, ISensor> Sensors => _map.Readings;
+    private SensorStatus _status = SensorStatus.Starting;
+    private Dictionary<string, float?>? _snapshot;
+    private SamplingPlan? _plan;
+    private string[] _gpuKeys = [], _cpuKeys = [], _boardKeys = [], _batteryKeys = [], _diskKeys = [], _fans = [];
+    private bool _open, _probeGpu, _gpuNative;
+    private int _force;
+    private long _nextCpu, _nextGpu, _nextDisk, _nextBattery, _nextBoard, _nextFans;
+    private long _nextOpen;
+    private long _nextPlatform, _nextOtherGpu, _lastCpu;
+    private bool _diskFallback;
+    private int _gpuFailures;
+
+    public void ForceRefresh() => Interlocked.Exchange(ref _force, 1);
+
+    public SensorFrame Poll(SamplingPlan plan, bool diskFallback, bool clockFallback, bool nativeGpu, bool nativePackage)
     {
-        private readonly Computer _computer;
-        private readonly Settings _cfg;
-        private readonly SensorMap _sensorMap;
-        private readonly NetworkManager _networkManager;
-        private readonly DiskManager _diskManager;
-        
-        private readonly object _lock;
-        private readonly Dictionary<string, float> _lastValidMap; 
-        
-        // 子服务与处理器
-        private readonly PerformanceCounterManager _perfManager;
-        private readonly ComponentProcessor _componentProcessor;
-
-        // Tick 级智能缓存 (防止同帧重复计算)
-        private readonly Dictionary<string, float> _tickCache = new();
-
-        // 对象级缓存：(Sensor对象)
-        private Dictionary<string, ISensor> _manualSensorCache = new();
-
-        private const float AutoMoboTempHardMax = 95f;
-        private const float ManualMoboTempHardMax = 125f;
-
-        // 配置版本追踪，用于自动触发预热
-        private string _lastPrefCpuFan = "";
-        private string _lastPrefCpuPump = "";
-        private string _lastPrefCaseFan = "";
-        private string _lastPrefMoboTemp = "";
-        private string _lastPrefDisk = "";
-        private string _lastPrefNet = "";
-        private string _lastPrefGpu = "";
-        
-        public HardwareValueProvider(Computer c, Settings s, SensorMap map, NetworkManager net, DiskManager disk, PerformanceCounterManager perfManager, object syncLock, Dictionary<string, float> lastValid)
+        var started = Stopwatch.GetTimestamp();
+        long now = Environment.TickCount64;
+        bool force = Interlocked.Exchange(ref _force, 0) != 0;
+        if (_plan != plan || force) _nextOpen = 0;
+        if (now < _nextOpen) return Snapshot(plan, started);
+        try
         {
-            _computer = c;
-            _cfg = s;
-            _sensorMap = map;
-            _networkManager = net;
-            _diskManager = disk;
-            
-            _perfManager = perfManager;
-            _lock = syncLock;
-            _lastValidMap = lastValid;
-
-            // 初始化子服务
-            _componentProcessor = new ComponentProcessor(c, s, map);
-        }
-
-        // ★★★ [新增] 清空缓存并重新预热（当硬件重载或配置变更时调用） ★★★
-        public void PreCacheAllSensors(SensorMap map)
-        {
-            var newCache = map.GetInternalMap();
-
-            // 记录当前预热的配置版本
-            _lastPrefCpuFan = _cfg.PreferredCpuFan;
-            _lastPrefCpuPump = _cfg.PreferredCpuPump;
-            _lastPrefCaseFan = _cfg.PreferredCaseFan;
-            _lastPrefMoboTemp = _cfg.PreferredMoboTemp;
-            _lastPrefDisk = _cfg.PreferredDisk;
-            _lastPrefNet = _cfg.PreferredNetwork;
-            _lastPrefGpu = _cfg.PreferredGpu ?? "";
-
-            // 1. 预查找用户指定的首选传感器 (风扇、水泵、主板温度)
-            string[] preferredKeys = { "CPU.Fan", "CPU.Pump", "CASE.Fan", "MOBO.Temp" };
-            foreach (var key in preferredKeys)
+            if (force) ResetComputer();
+            if (_plan != plan || !_open) Bind(plan);
+            else if (_map.Expired) CacheSensors(plan);
+            if (diskFallback != _diskFallback)
             {
-                string pref = (key == "CPU.Fan") ? _lastPrefCpuFan :
-                             (key == "CPU.Pump") ? _lastPrefCpuPump :
-                             (key == "CASE.Fan") ? _lastPrefCaseFan : _lastPrefMoboTemp;
+                _diskFallback = diskFallback;
+                _nextDisk = 0;
+            }
 
-                SensorType type = (key == "MOBO.Temp") ? SensorType.Temperature : SensorType.Fan;
-
-                if (!string.IsNullOrEmpty(pref) && !pref.Contains("自动") && !pref.Contains("Auto"))
+            if (nativeGpu && !_gpuNative)
+            {
+                // Never replay an old GPU reading if a native query later fails.
+                foreach (var key in _gpuKeys) _values.Remove(key);
+                _snapshot = null;
+                _nextGpu = 0;
+            }
+            _gpuNative = nativeGpu;
+            if (!nativeGpu && _gpuKeys.Length > 0 && now >= _nextGpu)
+            {
+                _snapshot = null;
+                try
                 {
-                    var s = FindSensorReverse(pref, type);
-                    if (s != null) newCache[key] = s;
+                    var t = Stopwatch.GetTimestamp();
+                    ReadGpu(plan);
+                    _nextGpu = now + (Stopwatch.GetElapsedTime(t).TotalMilliseconds > 30 ? 490 : 0);
+                    _gpuFailures = 0;
+                }
+                catch (Exception ex)
+                {
+                    Invalidate(_gpuKeys, ex);
+                    _nextGpu = now + 1000;
+                    if (++_gpuFailures >= 3) ResetComputer();
                 }
             }
 
-            // 2. 预查找首选磁盘 (DISK.*)
-            if (!string.IsNullOrEmpty(_lastPrefDisk))
+            // On some laptops an LHM sweep costs hundreds of milliseconds. The
+            // Windows package counter can refresh power without that sweep.
+            if (_cpuKeys.Length > 0 && now >= _nextCpu && (clockFallback || plan.Has("CPU.Temp") ||
+                (!nativePackage && (plan.TotalPower || plan.Has("CPU.Power"))) || (plan.TotalPower && now >= _nextPlatform)))
             {
-                var disk = _computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Storage && h.Name.Equals(_lastPrefDisk, StringComparison.OrdinalIgnoreCase));
-                if (disk != null)
+                _snapshot = null;
+                _nextCpu = now + 480;
+                try
                 {
-                    foreach (var s in disk.Sensors)
+                    var t = Stopwatch.GetTimestamp();
+                    UpdateHardware(HardwareType.Cpu);
+                    _lastCpu = Environment.TickCount64;
+                    // Some hybrid CPUs take >350 ms to read all the core MSRs.
+                    // Leave at least one second of headroom on these machines.
+                    if (Stopwatch.GetElapsedTime(t).TotalMilliseconds > 100)
+                        _nextCpu = Environment.TickCount64 + 990;
+                    foreach (var key in _cpuKeys)
                     {
-                        if (s.SensorType == SensorType.Throughput)
+                        _values[key] = key switch
                         {
-                            if (SensorMap.Has(s.Name, "read")) newCache["DISK.Read"] = s;
-                            else if (SensorMap.Has(s.Name, "write")) newCache["DISK.Write"] = s;
-                        }
+                            "CPU.Temp" => _map.CpuTemp(),
+                            "CPU.Power" => ReadSensor(key) is float power && power is > 0 and <= 600 ? power : null,
+                            "CPU.Platform" => ReadSensor(key) is float system && system is > 0 and <= 4000 ? system : null,
+                            "CPU.Clock" => _map.CpuClock(),
+                            _ => ReadSensor(key)
+                        };
                     }
-                    
-                    // 独立处理温度筛选逻辑 (复用 DiskManager 算法)
-                    var bestTemp = DiskManager.FindBestTempSensor(disk);
-                    if (bestTemp != null) newCache["DISK.Temp"] = bestTemp;
+                    _nextPlatform = _values.GetValueOrDefault("CPU.Platform").HasValue ? 0 : now + 60_000;
                 }
+                catch (Exception ex) { Invalidate(_cpuKeys, ex); }
+            }
+            else if (now - _lastCpu > 5000 && _values.Remove("CPU.Power")) _snapshot = null;
+
+            if ((_boardKeys.Length > 0 || _fans.Length > 0) && now >= _nextBoard)
+            {
+                _snapshot = null;
+                _nextBoard = now + 2990;
+                try
+                {
+                    foreach (var hardware in _computer.Hardware)
+                        if (hardware.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO)
+                            UpdateBranch(hardware);
+                    foreach (var key in _boardKeys)
+                        _values[key] = key == "MOBO.Temp" ? ValidTemp(ReadSensor(key)) : ReadSensor(key);
+                }
+                catch (Exception ex) { Invalidate(_boardKeys, ex); }
             }
 
-            // 3. 预查找首选网络 (NET.*)
-            if (!string.IsNullOrEmpty(_lastPrefNet))
+            if (_batteryKeys.Length > 0 && now >= _nextBattery)
             {
-                var net = _computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Network && h.Name.Equals(_lastPrefNet, StringComparison.OrdinalIgnoreCase));
-                if (net != null)
+                _snapshot = null;
+                _nextBattery = now + 1990;
+                try
                 {
-                    foreach (var s in net.Sensors)
+                    UpdateHardware(HardwareType.Battery);
+                    foreach (var key in _batteryKeys) _values[key] = BatteryService.GetBatteryValue(key, Sensors);
+                }
+                catch (Exception ex) { Invalidate(_batteryKeys, ex); }
+            }
+
+            // Selecting an integrated GPU for its load must not add its watts
+            // to a CPU package that already includes that GPU.
+            if (plan.TotalPower && _map.OtherDiscreteGpu != null && now >= _nextOtherGpu)
+            {
+                _snapshot = null;
+                _nextOtherGpu = now + 490;
+                _values["SYS.Discrete"] = null;
+                if (_values.GetValueOrDefault("BAT.Power") is not < 0 &&
+                    !_values.GetValueOrDefault("CPU.Platform").HasValue)
+                {
+                    try
                     {
-                        if (s.SensorType == SensorType.Throughput)
-                        {
-                            if (SensorMap.Has(s.Name, "upload") || SensorMap.Has(s.Name, "sent") || SensorMap.Has(s.Name, "up")) newCache["NET.Up"] = s;
-                            else if (SensorMap.Has(s.Name, "download") || SensorMap.Has(s.Name, "received") || SensorMap.Has(s.Name, "down")) newCache["NET.Down"] = s;
-                        }
+                        _map.OtherDiscreteGpu.Update();
+                        _values["SYS.Discrete"] = ReadSensor("SYS.Discrete");
                     }
+                    catch (Exception ex) { Debug.WriteLine(ex); }
                 }
             }
 
-            // 4. 原子更新缓存
-            lock (_lock)
+            bool needIo = _diskFallback || plan.Config.PreferredDisk.Length > 0 || !plan.Config.UseWinPerCounters;
+            if (_diskKeys.Length > 0 && now >= _nextDisk && (needIo || plan.Has("DISK.Temp")))
             {
-                _manualSensorCache = newCache;
-                _tickCache.Clear();
-                _componentProcessor.ClearCache();
+                _snapshot = null;
+                _nextDisk = now + (needIo && plan.DiskIO ? 490 : 4990);
+                try
+                {
+                    _disk.Update();
+                    foreach (var key in _diskKeys) _values[key] = _disk.GetValue(key);
+                }
+                catch (Exception ex) { Invalidate(_diskKeys, ex); }
+            }
+
+            if (_fans.Length > 0 && now >= _nextFans)
+            {
+                _snapshot = null;
+                _nextFans = now + 1990;
+                try
+                {
+                    foreach (var key in _fans) _values[key] = _firmware.ReadFan(key == "FAN.1" ? 1 : 2) ?? ReadSensor(key);
+                }
+                catch (Exception ex) { Invalidate(_fans, ex); }
             }
         }
-
-        /// <summary>
-        /// 极速反向查找：解析保存的字符串（格式：SensorName [HardwareName]）并定位到 ISensor 对象
-        /// </summary>
-        private ISensor? FindSensorReverse(string savedString, SensorType type)
+        catch (Exception ex)
         {
-            if (string.IsNullOrEmpty(savedString) || savedString.Contains("Auto") || savedString.Contains("自动")) 
-                return null;
-
-            int idx = savedString.LastIndexOf('[');
-            if (idx < 0) return null; 
-
-            string targetSensorName = savedString.Substring(0, idx).Trim();
-            string targetHardwareName = savedString.Substring(idx + 1).TrimEnd(']');
-
-            ISensor? SearchBranch(IHardware h)
-            {
-                foreach (var s in h.Sensors)
-                {
-                    if (s.SensorType == type && s.Name == targetSensorName)
-                        return s; 
-                }
-                foreach (var sub in h.SubHardware)
-                {
-                    var s = SearchBranch(sub);
-                    if (s != null) return s;
-                }
-                return null;
-            }
-
-            foreach (var hw in _computer.Hardware)
-            {
-                if (hw.Name == targetHardwareName)
-                {
-                    return SearchBranch(hw);
-                }
-            }
-            return null;
+            Debug.WriteLine(ex);
+            ResetComputer();
+            _plan = plan;
+            _values.Clear();
+            _snapshot = null;
+            _status = new SensorStatus(true, PawnIo.IsInstalled, "", "", [], [], "硬件初始化失败，将自动重试");
+            _nextOpen = now + 10_000;
         }
+        return Snapshot(plan, started);
+    }
 
-        public void ClearCache()
+    private SensorFrame Snapshot(SamplingPlan plan, long started) =>
+        new(plan, Environment.TickCount64, _snapshot ??= new(_values), _status,
+            Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+
+    private void Bind(SamplingPlan plan)
+    {
+        _values.Clear();
+        _snapshot = null;
+        _gpuNative = false;
+        _cpuKeys = plan.SensorKeys.Where(k => k is "CPU.Temp" or "CPU.Power" or "CPU.Clock" or "CPU.Platform").ToArray();
+        _gpuKeys = plan.SensorKeys.Where(k => k.StartsWith("GPU.", StringComparison.Ordinal)).ToArray();
+        _boardKeys = plan.Keys.Where(k => k == "MOBO.Temp").ToArray();
+        _batteryKeys = plan.SensorKeys.Where(k => k.StartsWith("BAT.", StringComparison.Ordinal)).ToArray();
+        _diskKeys = plan.Keys.Where(k => k.StartsWith("DISK.", StringComparison.Ordinal)).ToArray();
+        _fans = plan.Keys.Where(k => k is "FAN.1" or "FAN.2").ToArray();
+
+        // Enable groups lazily. LHM attaches devices to an already-open computer.
+        // Keeping a group attached when hidden avoids re-opening drivers on every
+        // settings edit. Hidden devices receive no further Update calls.
+        // Intel integrated graphics are enumerated from the CPU group. This
+        // must precede enabling GPUs even for an island showing GPU load only.
+        if (_cpuKeys.Length > 0 || _gpuKeys.Length > 0) _computer.IsCpuEnabled = true;
+        if (_gpuKeys.Length > 0) _computer.IsGpuEnabled = true;
+        if (_boardKeys.Length > 0 || _fans.Length > 0) _computer.IsMotherboardEnabled = true;
+        if (_batteryKeys.Length > 0) _computer.IsBatteryEnabled = true;
+        if (_diskKeys.Length > 0) _computer.IsStorageEnabled = true;
+        if (!_open) { _computer.Open(); _open = true; }
+        // Some groups expose sensors only after the first read. A faulty
+        // battery or board must not prevent the other groups from opening.
+        try { if (_batteryKeys.Length > 0) UpdateHardware(HardwareType.Battery); }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+        try
         {
-            lock (_lock)
-            {
-                _manualSensorCache.Clear();
-                _tickCache.Clear();
-                _componentProcessor.ClearCache();
-            }
+            if (_boardKeys.Length > 0 || _fans.Length > 0)
+                foreach (var hw in _computer.Hardware.Where(hw => hw.HardwareType == HardwareType.Motherboard))
+                    UpdateBranch(hw);
         }
+        catch (Exception ex) { Debug.WriteLine(ex); }
 
-        /// <summary>
-        /// 每一轮更新开始时的准备工作（清空帧缓存、检查配置变更、更新电源状态）
-        /// </summary>
-        public void OnUpdateTickStarted()
+        CacheSensors(plan);
+        _nextCpu = _nextGpu = _nextBoard = _nextBattery = _nextDisk = _nextFans = 0;
+        _nextPlatform = _nextOtherGpu = _lastCpu = 0;
+        _plan = plan;
+    }
+
+    private void CacheSensors(SamplingPlan plan)
+    {
+        _map.Rebuild(_computer, plan.Config);
+        _probeGpu = true;
+        _disk.Bind(_computer, plan.Config);
+        var gpuName = _map.CachedGpu?.Name ?? "";
+        if (gpuName != _status.Gpu) Settings.DetectedGpuVramTotalGB = 0;
+        _status = new SensorStatus(true, PawnIo.IsInstalled, gpuName, _disk.SelectedName,
+            HardwareScanner.ListAllGpuOptions(_computer),
+            _computer.Hardware.Where(h => h.HardwareType == HardwareType.Storage).Select(h => h.Name).Distinct().ToArray(),
+            IsNvidia: _map.CachedGpu?.HardwareType == HardwareType.GpuNvidia, IsDiscrete: _map.SelectedDiscrete);
+        foreach (var hw in _computer.Hardware) DisableHistory(hw);
+    }
+
+    private static void DisableHistory(IHardware hardware)
+    {
+        foreach (var sensor in hardware.Sensors) sensor.ValuesTimeWindow = TimeSpan.Zero;
+        foreach (var sub in hardware.SubHardware) DisableHistory(sub);
+    }
+
+    private void ReadGpu(SamplingPlan plan)
+    {
+        if (_map.CachedGpu is not { } gpu) return;
+        gpu.Update();
+        if (_probeGpu)
         {
-            lock (_lock)
-            {
-                _tickCache.Clear();
-
-                bool gpuChanged = _lastPrefGpu != (_cfg.PreferredGpu ?? "");
-                if (gpuChanged)
-                {
-                    _sensorMap.Rebuild(_computer, _cfg);
-                }
-
-                // 自动检测配置变更：如果用户更改了首选风扇/磁盘/显卡，立即自动预热
-                if (gpuChanged ||
-                    _lastPrefCpuFan != _cfg.PreferredCpuFan ||
-                    _lastPrefCpuPump != _cfg.PreferredCpuPump ||
-                    _lastPrefCaseFan != _cfg.PreferredCaseFan ||
-                    _lastPrefMoboTemp != _cfg.PreferredMoboTemp ||
-                    _lastPrefDisk != _cfg.PreferredDisk ||
-                    _lastPrefNet != _cfg.PreferredNetwork)
-                {
-                    PreCacheAllSensors(_sensorMap);
-                }
-            }
+            // Intel D3D load and shared memory appear only after Update().
+            _map.Rebuild(_computer, plan.Config);
+            DisableHistory(gpu);
+            _probeGpu = false;
         }
-
-
-        // ===========================================================
-        // ===================== 公共取值入口 =========================
-        // ===========================================================
-        public float? GetStartupValue(string key)
+        foreach (var key in _gpuKeys)
         {
-            if (key == "DATA.DayUp" || key == "DATA.DayDown" || key == "DATA.Up" || key == "DATA.Down")
+            float? value = key switch
             {
-                var todayTraffic = TrafficLogger.GetTodayStats();
-                return key.IndexOf("Down", StringComparison.OrdinalIgnoreCase) >= 0 ? todayTraffic.down : todayTraffic.up;
-            }
-
-            if (_lastValidMap.TryGetValue(key, out float lastVal)) return lastVal;
-
-            bool useCounter = _cfg.UseWinPerCounters && _perfManager.IsInitialized;
-            if (!useCounter) return null;
-
-            if (key == "CPU.Load")
-            {
-                var cpuLoad = _perfManager.GetCpuLoad();
-                return cpuLoad.HasValue ? Math.Clamp(cpuLoad.Value, 0f, 100f) : null;
-            }
-
-            if (key == "CPU.Clock")
-            {
-                return _perfManager.GetCpuFreq();
-            }
-
-            if (key == "MEM.Load")
-            {
-                var memData = _perfManager.GetMemoryData();
-                if (memData.Load.HasValue && Settings.DetectedRamTotalGB <= 0 && _perfManager.TotalMemoryGB > 0.1f)
-                {
-                    Settings.DetectedRamTotalGB = _perfManager.TotalMemoryGB;
-                }
-                return memData.Load;
-            }
-
-            if (key == "DISK.Read") return _perfManager.GetDiskRead();
-            if (key == "DISK.Write") return _perfManager.GetDiskWrite();
-            if (key == "DISK.Activity")
-            {
-                var diskActive = _perfManager.GetDiskActive();
-                return diskActive.HasValue ? Math.Clamp(diskActive.Value, 0f, 100f) : null;
-            }
-
-            return null;
-        }
-
-        public float? GetValue(string key)
-        {
-            // ★★★ [优化] 使用 TryEnter 避免 UI 线程因后台重载而卡死 ★★★
-            // 如果 10ms 内拿不到锁（说明正在重载硬件），直接返回 null
-            bool lockTaken = false;
-            try
-            {
-                Monitor.TryEnter(_lock, 10, ref lockTaken);
-                if (!lockTaken) 
-                {
-                    // ★★★ [Fix] 如果无法获取锁（硬件正在重载），优先返回上一帧的有效值，防止 UI 闪烁 ★★★
-                    // 因为 _lastValidMap 仅在 GetValue 内部（即 UI 线程）写入，
-                    // 而后台线程（UpdateAll/Reload）只读不写或完全不访问它，
-                    // 所以此时读取是安全的（虽然没有锁，但没有并发写入）。
-                    if (_lastValidMap.TryGetValue(key, out float lastVal)) return lastVal;
-                    return null;
-                }
-
-                // ★★★ [新增 3] 优先查缓存，如果本帧算过，直接返回 ★★★
-                if (_tickCache.TryGetValue(key, out float cachedVal)) return cachedVal;
-
-
-
-                // 定义临时结果变量
-                float? result = null;
-                bool skipGenericFallback = false;
-                
-                // ★★★ [核心逻辑] 全局开关判断：只有当开关开启，且管理器已初始化成功时，才尝试走计数器 ★★★
-                // 这里的 UseWindowsPerformanceCounters 对应 Step 1 中 Settings 新增的属性
-                bool useCounter = _cfg.UseWinPerCounters && _perfManager.IsInitialized;
-
-                // ★★★ [终极优化] 使用 switch 替代 if-else 链，实现 O(1) 哈希跳转 ★★★
-                switch (key)
-                {
-                    // 1. CPU.Load
-                    case "CPU.Load":
-                        if (useCounter)
-                        {
-                            result = _perfManager.GetCpuLoad();
-                            if (result.HasValue && result.Value > 100f) result = 100f;
-                        }
-
-                        if (result == null)
-                        {
-                            // [Fix] 优先使用 LHM 的 "Total" 聚合传感器（与任务管理器一致）
-                            // 然后才回退到各核心平均值计算
-                            if (_manualSensorCache.TryGetValue("CPU.Load", out var totalSensor) && totalSensor.Value.HasValue)
-                            {
-                                result = totalSensor.Value.Value;
-                            }
-
-                            // 如果 Total 传感器不可用，才回退到核心平均值
-                            if (result == null)
-                            {
-                                result = _componentProcessor.GetCpuLoad();
-                            }
-
-                            if (result == null) result = 0f;
-                        }
-                        break;
-
-                    // 2. CPU.Temp
-                    case "CPU.Temp":
-                        result = _componentProcessor.GetCpuTemp();
-                        if (result == null && _manualSensorCache.TryGetValue("CPU.Temp", out var fallbackT))
-                        {
-                            result = fallbackT.Value;
-                        }
-                        if (result == null) result = 0f;
-                        break;
-
-                    // 4. 每日流量
-                    case "DATA.DayUp":
-                        result = TrafficLogger.GetTodayStats().up;
-                        break;
-                    case "DATA.DayDown":
-                        result = TrafficLogger.GetTodayStats().down;
-                        break;
-
-                    // 6. 内存
-                    case "MEM.Load":
-                        if (useCounter)
-                        {
-                            var memData = _perfManager.GetMemoryData();
-                            if (memData.Load.HasValue)
-                            {
-                                result = memData.Load.Value;
-                                if (Settings.DetectedRamTotalGB <= 0 && _perfManager.TotalMemoryGB > 0.1f)
-                                {
-                                    Settings.DetectedRamTotalGB = _perfManager.TotalMemoryGB;
-                                }
-                            }
-                        }
-
-                        if (result == null)
-                        {
-                            // 1. 尝试获取基础数据 (Used, Available)
-                            // 这是最可靠的数据源，既能算出负载，也能初始化总容量
-                            float? usedVal = null;
-                            float? availVal = null;
-                            if (_manualSensorCache.TryGetValue("MEM.Used", out var u) && u.Value.HasValue) usedVal = u.Value.Value;
-                            if (_manualSensorCache.TryGetValue("MEM.Available", out var a) && a.Value.HasValue) availVal = a.Value.Value;
-
-                            // 2. 优先通过计算获取结果 (Used / (Used + Available))
-                            // 这种方式能同时确保 Load 百分比和 Total 容量都被正确处理，避免"有负载没容量"的问题
-                            if (usedVal.HasValue && availVal.HasValue)
-                            {
-                                float memTotal = usedVal.Value + availVal.Value;
-                                if (memTotal > 0)
-                                {
-                                    // 初始化总容量 (供容量显示模式使用)
-                                    if (Settings.DetectedRamTotalGB <= 0)
-                                    {
-                                        Settings.DetectedRamTotalGB = memTotal > 512.0f ? memTotal / 1024.0f : memTotal;
-                                    }
-
-                                    // 计算负载百分比
-                                    result = (usedVal.Value / memTotal) * 100.0f;
-                                }
-                            }
-
-                            // 3. 兜底：如果无法计算 (缺 Used/Available)，才尝试读取原生 Load 传感器
-                            if (result == null && _manualSensorCache.TryGetValue("MEM.Load", out var sLoad) && sLoad.Value.HasValue)
-                            {
-                                result = sLoad.Value.Value;
-                            }
-                        }
-                        else
-                        {
-                            break; 
-                        }
-                        break;
-
-                    // 7. 显存
-                    case "GPU.VRAM":
-                        float? used = GetValue("GPU.VRAM.Used");
-                        float? total = GetValue("GPU.VRAM.Total");
-                        if (used.HasValue && total.HasValue && total > 0)
-                        {
-                            if (Settings.DetectedGpuVramTotalGB <= 0) Settings.DetectedGpuVramTotalGB = total.Value / 1024f;
-                            if (total > 10485760) { used /= 1048576f; total /= 1048576f; }
-                            result = used / total * 100f;
-                        }
-                        else
-                        {
-                            if (_manualSensorCache.TryGetValue("GPU.VRAM.Load", out var s) && s.Value.HasValue) result = s.Value;
-                        }
-                        break;
-
-                    // 8. 风扇/泵 (带 Max 记录)
-                    case "CPU.Fan":
-                    case "CPU.Pump":
-                    case "CASE.Fan":
-                    case "GPU.Fan":
-                        if (_manualSensorCache.TryGetValue(key, out var sFan))
-                        {
-                            result = sFan.Value;
-                        }
-                        else 
-                        {
-                            if (_manualSensorCache.TryGetValue(key, out var autoS) && autoS.Value.HasValue)
-                                result = autoS.Value.Value;
-                        }
-                        if (result.HasValue && result.Value < 10000f) 
-                            _cfg.UpdateMaxRecord(key, result.Value);
-                        break;
-
-                    // 主板温度
-                    case "MOBO.Temp":
-                        skipGenericFallback = true;
-                        if (_manualSensorCache.TryGetValue(key, out var sMobo))
-                        {
-                            result = ReadMoboTemperature(sMobo);
-                        }
-                        break;
-
-                    case "FPS":
-                        result = 0f;
-                        break;
-
-                    // 电池
-                    case "BAT.Percent":
-                    case "BAT.Power":
-                    case "BAT.Voltage":
-                    case "BAT.Current":
-                        result = BatteryService.GetBatteryValue(key, _manualSensorCache);
-                        break;
-
-
-                    // 默认分支：处理模糊匹配 (StartsWith/Contains)
-                    default:
-                        if (key.StartsWith("NET"))
-                        {
-                            if (_manualSensorCache.TryGetValue(key, out var sNet))
-                            {
-                                result = sNet.Value;
-                            }
-                            
-                            if (result == null)
-                            {
-                                result = _networkManager.GetBestValue(key, _computer, _cfg, _lastValidMap, _lock);
-                            }
-                        }
-                        else if (key.StartsWith("DISK"))
-                        {
-                            bool isSpecificDisk = !string.IsNullOrEmpty(_cfg.PreferredDisk);
-                            if (useCounter && !isSpecificDisk)
-                            {
-                                if (key == "DISK.Read") result = _perfManager.GetDiskRead();
-                                else if (key == "DISK.Write") result = _perfManager.GetDiskWrite();
-                                else if (key == "DISK.Activity") 
-                                {
-                                    result = _perfManager.GetDiskActive();
-                                    if (result.HasValue) result = Math.Clamp(result.Value, 0f, 100f);
-                                }
-                            }
-
-                            if (result == null && _manualSensorCache.TryGetValue(key, out var sDisk))
-                            {
-                                result = sDisk.Value;
-                            }
-
-                            if (result == null)
-                            {
-                                result = _diskManager.GetBestValue(key, _computer, _cfg, _lastValidMap, _lock);
-                            }
-                        }
-                        else if (key.Contains("Clock") || key.Contains("Power"))
-                        {
-                            if (useCounter && key == "CPU.Clock")
-                            {
-                                result = _perfManager.GetCpuFreq();
-                            }
-                            
-                            if (result == null)
-                            {
-                                result = _componentProcessor.GetCompositeValue(key, _manualSensorCache);
-                            }
-                        }
-                        break;
-                }
-
-                // 10. 通用传感器查找 (兜底)
-                // ★★★ [优化] 移除锁和 _sensorMap 查找，直接查静态缓存 ★★★
-                if (!skipGenericFallback && result == null && _manualSensorCache.TryGetValue(key, out var sGen))
-                {
-                    var val = sGen.Value;
-                    if (val.HasValue && !float.IsNaN(val.Value)) 
-                    { 
-                        _lastValidMap[key] = val.Value; 
-                        result = val.Value; 
-                    }
-                    else if (_lastValidMap.TryGetValue(key, out var last))
-                    {
-                        result = last;
-                    }
-                }
-
-                // ★★★ [新增 4] 写入缓存并返回 ★★★
-                if (result.HasValue)
-                {
-                    _tickCache[key] = result.Value;
-                    return result.Value;
-                }
-
-                return null;
-            }
-            finally
-            {
-                if (lockTaken) Monitor.Exit(_lock);
-            }
-        }
-
-        private float? ReadMoboTemperature(ISensor sensor)
-        {
-            bool manualSensor = IsManualMoboTemperatureSelected();
-            var raw = sensor.Value;
-            if (!raw.HasValue || float.IsNaN(raw.Value) || float.IsInfinity(raw.Value) || raw.Value <= 0f)
-            {
-                return GetLastValidMoboTemperature(manualSensor);
-            }
-
-            float value = raw.Value;
-            bool overHardMax = manualSensor ? value > ManualMoboTempHardMax : value >= AutoMoboTempHardMax;
-            if (overHardMax)
-            {
-                return GetLastValidMoboTemperature(manualSensor);
-            }
-
-            _lastValidMap["MOBO.Temp"] = value;
-            return value;
-        }
-
-        private bool IsManualMoboTemperatureSelected()
-        {
-            string pref = _cfg.PreferredMoboTemp ?? "";
-            return !string.IsNullOrWhiteSpace(pref) &&
-                   !pref.Contains("自动", StringComparison.OrdinalIgnoreCase) &&
-                   !pref.Contains("Auto", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private float? GetLastValidMoboTemperature(bool manualSensor)
-        {
-            float max = manualSensor ? ManualMoboTempHardMax : AutoMoboTempHardMax;
-            return _lastValidMap.TryGetValue("MOBO.Temp", out float last) &&
-                   last > 0f &&
-                   last <= max
-                ? last
-                : null;
-        }
-
-        public void Dispose()
-        {
+                "GPU.VRAM" => ReadVram(),
+                "GPU.Temp" => ValidTemp(ReadSensor(key)),
+                _ => ReadSensor(key)
+            };
+            _values[key] = value;
         }
     }
-}
 
+    private float? ReadVram()
+    {
+        float? used = ReadSensor("GPU.VRAM.Used"), total = ReadSensor("GPU.VRAM.Total");
+        if (total is > 0 && used is >= 0 && used <= total)
+        {
+            // LHM SmallData is MiB. Some external providers supply bytes.
+            Settings.DetectedGpuVramTotalGB = total.Value / (total > 10485760 ? 1073741824f : 1024f);
+            return used / total * 100f;
+        }
+        return ReadSensor("GPU.VRAM.Load");
+    }
+
+    private static float? ValidTemp(float? temp) => temp is > 0 and < 130 ? temp : null;
+    private float? ReadSensor(string key) => Sensors.GetValueOrDefault(key)?.Value;
+
+    private void UpdateHardware(HardwareType type)
+    {
+        foreach (var hw in _computer.Hardware)
+            if (hw.HardwareType == type) hw.Update();
+    }
+
+    private static void UpdateBranch(IHardware hw)
+    {
+        hw.Update();
+        foreach (var sub in hw.SubHardware) UpdateBranch(sub);
+    }
+
+    private void Invalidate(string[] keys, Exception exception)
+    {
+        Debug.WriteLine(exception);
+        foreach (var key in keys) _values[key] = null;
+    }
+
+    private void ResetComputer()
+    {
+        _open = false;
+        _plan = null;
+        try { _computer.Close(); } catch (Exception ex) { Debug.WriteLine(ex); }
+        _map.Clear();
+    }
+
+    public void Dispose()
+    {
+        _firmware.Dispose();
+        ResetComputer();
+    }
+}

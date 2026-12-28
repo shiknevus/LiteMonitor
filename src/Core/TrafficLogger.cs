@@ -1,192 +1,81 @@
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Text.Json; // 如果报错，请引用 System.Text.Json NuGet包，或改用 Newtonsoft
+using System.Globalization;
 
-namespace LiteMonitor.src.Core
+namespace LiteMonitor.src.Core;
+
+/// <summary>Update byte counts in memory. Serialize a snapshot off the sampling thread only when dirty.</summary>
+internal sealed class TrafficLogger(string path, TimeProvider? time = null)
 {
-    // === 数据模型 ===
-    public class TrafficData
+    internal static readonly TrafficLogger Current = new(Path.Combine(AppContext.BaseDirectory, "TrafficHistory.json"));
+    private readonly record struct DailyRecord(long Upload, long Download);
+    private sealed class TrafficData
     {
-        // Key格式: "2023-10-27"
-        public Dictionary<string, DailyRecord> History { get; set; } = new Dictionary<string, DailyRecord>();
+        public required Dictionary<string, DailyRecord?> History { get; init; }
     }
 
-    public class DailyRecord
+    private readonly PortableJson<TrafficData> _storage = new(path);
+    private readonly object _io = new(), _gate = new();
+    private Dictionary<string, DailyRecord?> _history = [];
+    private DateTime _day;
+    private string _key = "";
+    private long _revision, _savedRevision;
+
+    public void Load()
     {
-        public long Upload { get; set; }
-        public long Download { get; set; }
+        lock (_io)
+        {
+            var data = _storage.Load();
+            lock (_gate)
+            {
+                _history = data?.History ?? [];
+                _savedRevision = _revision = 0;
+            }
+        }
     }
 
-    // === 管理器 (静态单例) ===
-    public static class TrafficLogger
+    public void AddTraffic(long up, long down)
     {
-        private static readonly string _filePath = Path.Combine(AppContext.BaseDirectory, "TrafficHistory.json");
-        private static readonly string _backupPath = Path.Combine(AppContext.BaseDirectory, "TrafficHistory.json.bak");
-        private static readonly string _tempPath = Path.Combine(AppContext.BaseDirectory, "TrafficHistory.json.tmp");
-        private static readonly object _ioLock = new object(); // 文件锁
-        private static readonly object _dataLock = new object(); // 数据锁
-        // ====== 新增缓存字段 ======
-        private static DateTime _cachedDate;
-        private static string _cachedDateKey = "";
-
-        public static TrafficData Data { get; private set; } = new TrafficData();
-
-        // 启动时加载
-        public static void Load()
+        if (up < 0 || down < 0 || (up == 0 && down == 0)) return;
+        lock (_gate)
         {
-            lock (_ioLock)
-            {
-                TrafficData loaded = TryLoadFile(_filePath) ?? TryLoadFile(_backupPath) ?? new TrafficData();
-                loaded.History ??= new Dictionary<string, DailyRecord>();
-                lock (_dataLock)
-                {
-                    Data = loaded;
-                }
-            }
+            string today = Today();
+            var record = _history.GetValueOrDefault(today) ?? default;
+            _history[today] = new DailyRecord(Sum(record.Upload, up), Sum(record.Download, down));
+            _revision++;
         }
+    }
 
-        private static TrafficData? TryLoadFile(string path)
+    private static long Sum(long previous, long delta) => Math.Clamp(previous, 0, long.MaxValue - delta) + delta;
+
+    public (long up, long down) GetTodayStats()
+    {
+        lock (_gate)
         {
-            try
-            {
-                if (!File.Exists(path)) return null;
-
-                string json = File.ReadAllText(path);
-                return JsonSerializer.Deserialize<TrafficData>(json) ?? new TrafficData();
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[TrafficLogger] 读取历史流量失败: {path}, {ex.Message}");
-                return null;
-            }
+            var record = _history.GetValueOrDefault(Today()) ?? default;
+            return (Math.Max(0, record.Upload), Math.Max(0, record.Download));
         }
+    }
 
-        private static TrafficData CloneDataUnsafe()
+    private string Today()
+    {
+        var date = time?.GetLocalNow().Date ?? DateTime.Today;
+        if (_day == date) return _key;
+        _day = date;
+        return _key = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    }
+
+    public void Save()
+    {
+        lock (_io)
         {
-            Data.History ??= new Dictionary<string, DailyRecord>();
-            return new TrafficData
+            TrafficData snapshot;
+            long revision;
+            lock (_gate)
             {
-                History = Data.History.ToDictionary(
-                    kv => kv.Key,
-                    kv => new DailyRecord
-                    {
-                        Upload = kv.Value?.Upload ?? 0,
-                        Download = kv.Value?.Download ?? 0
-                    })
-            };
-        }
-
-        private static void AtomicWrite(string json)
-        {
-            string? dir = Path.GetDirectoryName(_filePath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-
-            File.WriteAllText(_tempPath, json);
-
-            if (File.Exists(_filePath))
-            {
-                try { File.Copy(_filePath, _backupPath, true); }
-                catch (Exception ex) { Debug.WriteLine($"[TrafficLogger] 写入备份失败: {ex.Message}"); }
+                if (_savedRevision == _revision) return;
+                revision = _revision;
+                snapshot = new TrafficData { History = new(_history) };
             }
-
-            File.Move(_tempPath, _filePath, true);
-        }
-
-        private static void CleanupTempFile()
-        {
-            try
-            {
-                if (File.Exists(_tempPath)) File.Delete(_tempPath);
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[TrafficLogger] 清理临时文件失败: {ex.Message}");
-            }
-        }
-
-        private static string SerializeSnapshot()
-        {
-            var opt = new JsonSerializerOptions { WriteIndented = true };
-            lock (_dataLock)
-            {
-                return JsonSerializer.Serialize(CloneDataUnsafe(), opt);
-            }
-        }
-
-        private static DailyRecord GetOrCreateTodayRecordUnsafe(string key)
-        {
-            Data.History ??= new Dictionary<string, DailyRecord>();
-            if (!Data.History.TryGetValue(key, out var record) || record == null)
-            {
-                record = new DailyRecord();
-                Data.History[key] = record;
-            }
-            return record;
-        }
-
-        private static string GetTodayKey()
-        {
-            if (DateTime.Today != _cachedDate)
-            {
-                _cachedDate = DateTime.Today;
-                _cachedDateKey = UIUtils.Intern(_cachedDate.ToString("yyyy-MM-dd"));
-            }
-            return _cachedDateKey;
-        }
-
-        private static void SaveInternal()
-        {
-            lock (_ioLock)
-            {
-                try
-                {
-                    string json = SerializeSnapshot();
-                    AtomicWrite(json);
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[TrafficLogger] 保存历史流量失败: {ex.Message}");
-                    CleanupTempFile();
-                }
-            }
-        }
-
-        // 关闭时保存
-        public static void Save()
-        {
-            SaveInternal();
-        }
-
-        // 核心：累加数据
-        public static void AddTraffic(long upBytes, long downBytes)
-        {
-            string key = GetTodayKey();
-
-            lock (_dataLock)
-            {
-                var record = GetOrCreateTodayRecordUnsafe(key);
-                record.Upload += upBytes;
-                record.Download += downBytes;
-            }
-        }
-
-        // 获取今日数据 (供 UI 显示)
-        public static (long up, long down) GetTodayStats()
-        {
-            string key = GetTodayKey();
-            lock (_dataLock)
-            {
-                Data.History ??= new Dictionary<string, DailyRecord>();
-                if (Data.History.TryGetValue(key, out var rec))
-                {
-                    return (rec.Upload, rec.Download);
-                }
-            }
-            return (0, 0);
+            if (_storage.Save(snapshot)) _savedRevision = revision;
         }
     }
 }

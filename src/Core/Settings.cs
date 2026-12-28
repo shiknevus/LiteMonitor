@@ -1,143 +1,104 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Drawing;
-using System.Linq;
+using System.Buffers;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace LiteMonitor
+namespace LiteMonitor;
+
+public sealed class Settings
 {
-    public class Settings
+    public bool FloatBarPinned { get; set; }
+    // Migration only. The current interface has one pin switch.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? FloatBarAutoHide { get; set; }
+    public string FloatBarPosition { get; set; } = "top_center";
+    public int FloatBarCustomX { get; set; } = -1;
+    // Keep the compact pill under the same screen point when metric widths change.
+    public int? FloatBarAnchorX { get; set; }
+    public string FloatBarScreen { get; set; } = "";
+    public int FloatBarScale { get; set; } = 100;
+    public const int MinExpandedFont = 12, DefaultExpandedFont = 16, MaxExpandedFont = 32;
+    public int ExpandedFontSize { get; set; } = DefaultExpandedFont;
+    public bool FloatBarMinimal { get; set; }
+    public bool FloatBarSingleRow { get; set; } = true;
+    public string CompactLeft { get; set; } = "NET.Down";
+    public string CompactRight { get; set; } = "NET.Up";
+    public bool FloatBarAnimations { get; set; } = true;
+    public bool HideAtEdge { get; set; } = true;
+    public bool HideInFullscreen { get; set; }
+    public int ExpandDelayMs { get; set; } = 60;
+    public int CollapseDelayMs { get; set; } = 320;
+    public int RefreshMs { get; set; } = 100;
+    public int MemoryDisplayMode { get; set; } = 1;
+    public string PreferredNetwork { get; set; } = "";
+    public string LastAutoNetwork { get; set; } = "";
+    public string PreferredDisk { get; set; } = "";
+    public string LastAutoDisk { get; set; } = "";
+    public string PreferredGpu { get; set; } = "";
+    public bool UseWinPerCounters { get; set; } = true;
+    public bool IgnoreSmbTraffic { get; set; } = true;
+
+    public static float DetectedRamTotalGB { get; set; }
+    public static float DetectedGpuVramTotalGB { get; set; }
+
+    public float RecordedMaxCpuPower { get; set; } = 65;
+    public float RecordedMaxCpuClock { get; set; } = 4200;
+    public float RecordedMaxGpuPower { get; set; } = 100;
+    public float RecordedMaxGpuClock { get; set; } = 1800;
+    public ThresholdsSet Thresholds { get; set; } = new();
+    public List<MonitorItemConfig> MonitorItems { get; set; } = [];
+
+    private static readonly SearchValues<char> Hex = SearchValues.Create("0123456789ABCDEFabcdef");
+    public const string DefaultColorSafe = "#4ADE80";
+    public const string DefaultColorWarn = "#FACC15";
+    public const string DefaultColorCrit = "#F87171";
+    public string ColorSafe { get; set; } = DefaultColorSafe;
+    public string ColorWarn { get; set; } = DefaultColorWarn;
+    public string ColorCrit { get; set; } = DefaultColorCrit;
+
+    public static Color ParseColor(string? hex, string fallback)
     {
-        // ====== 悬浮条 (FloatBar) ======
-        public bool FloatBarEnabled { get; set; } = true;
-        public bool FloatBarPinned { get; set; } = false;
-        public bool FloatBarAutoHide { get; set; } = true;
-        public string FloatBarPosition { get; set; } = "top_center";
-        public int FloatBarCustomX { get; set; } = -1;
-        public int FloatBarCustomY { get; set; } = -1;
-
-        // ====== 基础选项 ======
-        public bool AutoStart { get; set; } = false;
-        public int RefreshMs { get; set; } = 1000;
-        public int MemoryDisplayMode { get; set; } = 1;
-
-        // ====== 硬件首选绑定 ======
-        public string PreferredNetwork { get; set; } = "";
-        public string LastAutoNetwork { get; set; } = "";
-        public string PreferredDisk { get; set; } = "";
-        public string LastAutoDisk { get; set; } = "";
-        public string PreferredGpu { get; set; } = "";
-        public string PreferredCpuFan { get; set; } = "";
-        public string PreferredCpuPump { get; set; } = "";
-        public string PreferredCaseFan { get; set; } = "";
-        public string PreferredMoboTemp { get; set; } = "";
-
-        // ====== 性能与指标评估 ======
-        public bool UseWinPerCounters { get; set; } = true;
-        public bool IgnoreSmbTraffic { get; set; } = true;
-
-        [JsonIgnore] public static float DetectedRamTotalGB { get; set; } = 0;
-        [JsonIgnore] public static float DetectedGpuVramTotalGB { get; set; } = 0;
-
-        public float RecordedMaxCpuPower { get; set; } = 65.0f;
-        public float RecordedMaxCpuClock { get; set; } = 4200.0f;
-        public float RecordedMaxGpuPower { get; set; } = 100.0f;
-        public float RecordedMaxGpuClock { get; set; } = 1800.0f;
-        public float RecordedMaxFps { get; set; } = 144.0f;
-        public float RecordedMaxCpuFan { get; set; } = 4000;
-        public float RecordedMaxCpuPump { get; set; } = 5000;
-        public float RecordedMaxGpuFan { get; set; } = 3500;
-        public float RecordedMaxChassisFan { get; set; } = 3000;
-
-        [JsonIgnore] public long SessionUploadBytes { get; set; } = 0;
-        [JsonIgnore] public long SessionDownloadBytes { get; set; } = 0;
-
-        public ThresholdsSet Thresholds { get; set; } = new ThresholdsSet();
-
-        // ====== 数值三档颜色 (#RRGGBB) ======
-        public const string DefaultColorSafe = "#4ADE80";
-        public const string DefaultColorWarn = "#FACC15";
-        public const string DefaultColorCrit = "#F87171";
-        public string ColorSafe { get; set; } = DefaultColorSafe;
-        public string ColorWarn { get; set; } = DefaultColorWarn;
-        public string ColorCrit { get; set; } = DefaultColorCrit;
-
-        public static Color ParseColor(string? hex, string fallback)
-        {
-            try { return ColorTranslator.FromHtml(string.IsNullOrWhiteSpace(hex) ? fallback : hex); }
-            catch { return ColorTranslator.FromHtml(fallback); }
-        }
-
-        public static string ToHex(Color c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
-
-        public List<MonitorItemConfig> MonitorItems { get; set; } = new List<MonitorItemConfig>();
-
-        [JsonIgnore]
-        public static bool GlobalBlockSave 
-        { 
-            get => SettingsHelper.GlobalBlockSave; 
-            set => SettingsHelper.GlobalBlockSave = value; 
-        }
-
-        private static Settings? _instance;
-
-        public static Settings Load(bool forceReload = false)
-        {
-            if (_instance != null && !forceReload) return _instance;
-            _instance = SettingsHelper.Load(forceReload);
-            return _instance;
-        }
-
-        public Settings DeepClone()
-        {
-            var json = System.Text.Json.JsonSerializer.Serialize(this);
-            return System.Text.Json.JsonSerializer.Deserialize<Settings>(json) ?? new Settings();
-        }
-
-        public bool IsAnyEnabled(string prefix)
-        {
-            return MonitorItems.Any(x => x.VisibleInPanel && x.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-        }
-
-        public void UpdateMaxRecord(string key, float val)
-        {
-            if (key == "CPU.Power" && val > RecordedMaxCpuPower) RecordedMaxCpuPower = val;
-            else if (key == "CPU.Clock" && val > RecordedMaxCpuClock) RecordedMaxCpuClock = val;
-            else if (key == "GPU.Power" && val > RecordedMaxGpuPower) RecordedMaxGpuPower = val;
-            else if (key == "GPU.Clock" && val > RecordedMaxGpuClock) RecordedMaxGpuClock = val;
-        }
+        if (hex is { Length: 7 } && hex[0] == '#' && hex.AsSpan(1).IndexOfAnyExcept(Hex) < 0)
+            return ColorTranslator.FromHtml(hex);
+        return ColorTranslator.FromHtml(fallback);
     }
 
-    public class MonitorItemConfig
+    public static string ToHex(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+    public Settings DeepClone() => JsonSerializer.Deserialize<Settings>(JsonSerializer.SerializeToUtf8Bytes(this))!;
+
+    public void UpdateMaxRecord(string key, float value)
     {
-        public string Key { get; set; } = "";
-        public string UserLabel { get; set; } = "";
-        
-        [JsonIgnore]
-        public string DynamicLabel { get; set; } = "";
-
-        [JsonIgnore]
-        public string DisplayLabel => !string.IsNullOrEmpty(UserLabel) ? UserLabel : DynamicLabel;
-
-        public bool VisibleInPanel { get; set; } = true;
-        public int SortIndex { get; set; } = 0;
-    }
-
-    public class ThresholdsSet
-    {
-        public ValueRange Load { get; set; } = new ValueRange { Warn = 60, Crit = 85 };
-        public ValueRange Temp { get; set; } = new ValueRange { Warn = 50, Crit = 70 };
-        public ValueRange DiskIOMB { get; set; } = new ValueRange { Warn = 2, Crit = 8 };
-        public ValueRange NetUpMB { get; set; } = new ValueRange { Warn = 1, Crit = 2 };
-        public ValueRange NetDownMB { get; set; } = new ValueRange { Warn = 2, Crit = 8 };
-        public ValueRange DataUpMB { get; set; } = new ValueRange { Warn = 512, Crit = 1024 };
-        public ValueRange DataDownMB { get; set; } = new ValueRange { Warn = 2048, Crit = 5096 };
-    }
-
-    public class ValueRange
-    {
-        public double Warn { get; set; } = 0;
-        public double Crit { get; set; } = 0;
+        if (!float.IsFinite(value) || value <= 0) return;
+        switch (key)
+        {
+            case "CPU.Power": RecordedMaxCpuPower = Math.Max(RecordedMaxCpuPower, value); break;
+            case "CPU.Clock": RecordedMaxCpuClock = Math.Max(RecordedMaxCpuClock, value); break;
+            case "GPU.Power": RecordedMaxGpuPower = Math.Max(RecordedMaxGpuPower, value); break;
+            case "GPU.Clock": RecordedMaxGpuClock = Math.Max(RecordedMaxGpuClock, value); break;
+        }
     }
 }
 
+public sealed class MonitorItemConfig
+{
+    public string Key { get; set; } = "";
+    public string UserLabel { get; set; } = "";
+    public bool VisibleInPanel { get; set; } = true;
+    public int SortIndex { get; set; }
+}
+
+public sealed class ThresholdsSet
+{
+    public ValueRange Load { get; set; } = new() { Warn = 60, Crit = 85 };
+    public ValueRange Temp { get; set; } = new() { Warn = 50, Crit = 70 };
+    public ValueRange DiskIOMB { get; set; } = new() { Warn = 2, Crit = 8 };
+    public ValueRange NetUpMB { get; set; } = new() { Warn = 1, Crit = 2 };
+    public ValueRange NetDownMB { get; set; } = new() { Warn = 2, Crit = 8 };
+    public ValueRange DataUpMB { get; set; } = new() { Warn = 512, Crit = 1024 };
+    public ValueRange DataDownMB { get; set; } = new() { Warn = 2048, Crit = 5096 };
+}
+
+public sealed class ValueRange
+{
+    public double Warn { get; set; }
+    public double Crit { get; set; }
+}

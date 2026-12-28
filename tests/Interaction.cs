@@ -1,0 +1,357 @@
+using System.Diagnostics;
+using System.Drawing.Imaging;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using LiteMonitor.src.Core;
+using LiteMonitor.src.SystemServices;
+using LiteMonitor.src.UI;
+
+namespace LiteMonitor.Tests;
+
+internal static partial class Program
+{
+    private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+    private static T Field<T>(object target, string name) => (T)target.GetType().GetField(name, Private)!.GetValue(target)!;
+    private static object? Invoke(object target, string name, params object[] arguments) =>
+        target.GetType().GetMethod(name, Private)!.Invoke(target, arguments);
+
+    [DllImport("user32.dll")]
+    private static extern uint MsgWaitForMultipleObjectsEx(uint count, IntPtr handles, uint timeout, uint mask, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetGuiResources(IntPtr process, uint flags);
+
+    private static void Pump(int milliseconds, Func<bool>? done = null)
+    {
+        var watch = Stopwatch.StartNew();
+        do
+        {
+            Application.DoEvents();
+            if (done?.Invoke() == true) return;
+            MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, 10, 0x04ff, 4);
+        } while (watch.ElapsedMilliseconds < milliseconds);
+        Application.DoEvents();
+    }
+
+    private static void Interaction(string dir)
+    {
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        Directory.CreateDirectory(dir);
+        EdgeInteraction();
+        var config = Example();
+        config.CollapseDelayMs = 5000;
+        using var island = new FloatBarForm(config, useShell: false, () => Screen.PrimaryScreen!.WorkingArea.Location);
+        _ = island.Handle;
+        var layout = Field<IslandLayout>(island, "_layout");
+        var opening = Field<IslandMotion>(island, "_opening");
+        var detail = Field<IslandMotion>(island, "_details");
+        Check(!opening.Moving && opening.Value == 0, "Initial island is compact");
+        Check(island.Size == new Size(layout.Width, layout.Height), "Layered surface size");
+        var area = Screen.PrimaryScreen!.WorkingArea;
+        Check(island.Left == area.Left + (area.Width - island.Width) / 2, "Island centered");
+
+        void Click(Rectangle rect)
+        {
+            var args = new MouseEventArgs(MouseButtons.Left, 1, rect.Left + rect.Width / 2, rect.Top + rect.Height / 2, 0);
+            Invoke(island, "OnMouseDown", args);
+            Invoke(island, "OnMouseUp", args);
+        }
+
+        var buffer = Field<LayeredBuffer>(island, "_buffer");
+        Check(buffer.Present(island.Handle, island.Bounds, Field<Action<Graphics>>(island, "_draw")), "UpdateLayeredWindow");
+        Click(layout.Compact);
+        Pump(1000, () => !opening.Moving);
+        Check(opening.Value == 1, "Click to expand");
+        Click(layout.Pages[0][1].Bounds);
+        Pump(1000, () => !detail.Moving);
+        Check(detail.Value == 1 && island.Height == layout.Height + layout.DetailHeight, "Metric opens history");
+        Invoke(island, "AdjustFont", 30);
+        layout = Field<IslandLayout>(island, "_layout");
+        Check(config.ExpandedFontSize == 32 && Field<string>(island, "_detailKey") == "CPU.Load" &&
+            detail.Value == 1 && island.Height == layout.Height + layout.DetailHeight, "Font increase keeps selected trend visible");
+        Invoke(island, "AdjustFont", -30);
+        Check(config.ExpandedFontSize == 12, "Shortcut lower bound");
+        Invoke(island, "AdjustFont", 4);
+        Pump(550);
+        layout = Field<IslandLayout>(island, "_layout");
+        Check(config.ExpandedFontSize == 16 && SettingsHelper.Load().ExpandedFontSize == 16, "Coalesced wheel settings saved");
+        Click(new Rectangle(10, layout.Height, layout.Width - 20, layout.DetailHeight));
+        Pump(1000, () => !detail.Moving);
+        Check(detail.Value == 0 && island.Height == layout.Height, "Click to close history");
+        Click(layout.Tools[IslandAction.Pin]);
+        island.Collapse();
+        Check(config.FloatBarPinned && opening.Value == 1, "Pinned island resists auto collapse");
+        Click(layout.Tools[IslandAction.Collapse]);
+        Pump(1000, () => !opening.Moving);
+        Check(!config.FloatBarPinned && opening.Value == 0, "Manual close also unpins");
+
+        var dragOrigin = new MouseEventArgs(MouseButtons.Left, 1, layout.Width / 2, layout.Compact.Top + 4, 0);
+        Invoke(island, "OnMouseDown", dragOrigin);
+        typeof(FloatBarForm).GetField("_dragging", Private)!.SetValue(island, true);
+        Invoke(island, "MoveWithPointer", new Point(area.Left + 2, area.Top + 2));
+        Invoke(island, "OnMouseUp", dragOrigin);
+        Check(island.Left >= area.Left && island.Top == area.Top && island.Right <= area.Right, "Drag stays in work area");
+        Check(config.FloatBarPosition == "top_left" || area.Width - island.Width <= layout.Px(48), "Snap to edge");
+        Check(SettingsHelper.Load().FloatBarPosition == config.FloatBarPosition, "Docking saved to disk");
+        config.FloatBarPosition = "top_center";
+        island.ApplySettingsChange();
+        Check(island.Left == area.Left + (area.Width - island.Width) / 2, "Reset to center");
+
+        using var process = Process.GetCurrentProcess();
+        uint before = GetGuiResources(process.Handle, 0);
+        for (int i = 0; i < 8; i++)
+        {
+            island.Expand();
+            Pump(45);
+            island.Collapse();
+            Pump(30);
+        }
+        island.Collapse();
+        Pump(400, () => !opening.Moving);
+        Check(opening.Value == 0 && !opening.Moving, "Repeated animation reversals finish");
+        uint after = GetGuiResources(process.Handle, 0);
+        Console.WriteLine($"GDI handles around repeated animations: {before} to {after}");
+        Check(after <= before + 8, "No accumulation of GDI handles");
+
+        var ticks = new List<long>();
+        using (var timing = new CompositionClock(island, () => ticks.Add(Stopwatch.GetTimestamp())))
+        {
+            timing.Start();
+            Pump(1300);
+            timing.Stop();
+            int stopped = ticks.Count;
+            Pump(80);
+            Check(ticks.Count == stopped && stopped > 10, "Compositor starts/stops without backlog");
+        }
+        Stats("Compositor", ticks.Zip(ticks.Skip(1), (a,b) => Stopwatch.GetElapsedTime(a,b).TotalMilliseconds));
+        Console.WriteLine($"Compositor {ticks.Count} ticks in 1.3s, display DPI {island.DeviceDpi}");
+
+        var monitor = Field<HardwareMonitor>(island, "_monitor");
+        monitor.Configure(config, inspectAll: true);
+        SampleFrame? Last() => Field<SampleFrame?>(island, "_sample");
+        Pump(20000, () => Last() is { Plan.InspectAll: true, Sensors.Ready: true });
+        var frame = Last()!;
+        Check(frame is { Sensors.Ready: true, Plan.InspectAll: true }, "Full sensor scan");
+        Console.WriteLine($"Live survey {frame.Values.Count(x => x.Value.HasValue)}/{frame.Values.Count}  {frame.Sensors.Error}");
+        var history = Field<Dictionary<string, MetricHistory>>(island, "_history");
+        Check(history.ContainsKey("GPU.Load") && history.ContainsKey("NET.Down"), "History for live sources");
+        var switched = frame with { Sensors = frame.Sensors with { Gpu = "Test GPU" }, Network = "Test interface" };
+        Invoke(island, "CheckSources", switched);
+        Check(!history.ContainsKey("GPU.Load") && !history.ContainsKey("NET.Down") && history.ContainsKey("CPU.Load"),
+            "Switch clears only affected history");
+        Invoke(island, "CheckSources", frame);
+        using var settings = new SettingsForm(config)
+        {
+            Opacity = 0, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
+            Location = new Point(area.Left - 5000, area.Top)
+        };
+        settings.Show();
+        Pump(300);
+        settings.UpdateReadings(frame);
+        var pages = Field<Panel[]>(settings, "_pages");
+        var grid = Field<DataGridView>(settings, "_grid");
+        var nav = Field<Button[]>(settings, "_navigation");
+        for (int i = 0; i < nav.Length; i++)
+        {
+            nav[i].PerformClick();
+            Pump(60);
+            Check(pages[i].Visible && pages.Count(p => p.Visible) == 1, $"Page {i}");
+            CaptureForm(settings, Path.Combine(dir, $"settings-{i}.png"));
+        }
+        nav[1].PerformClick();
+        Pump(30);
+        Check(grid.RowCount == MetricLabelResolver.Items.Length && grid.Rows[0].Cells[2].Value?.ToString() != "—", "Live metric values");
+        grid.CurrentCell = grid.Rows[0].Cells[1];
+        var first = grid.Rows[0].Tag;
+        Invoke(settings, "MoveMetric", 1);
+        Check(grid.Rows[1].Tag == first && grid.CurrentRow?.Index == 1, "Move metric");
+        Invoke(settings, "MoveMetric", -1);
+        Check(grid.Rows[0].Tag == first, "Restore order");
+        Field<Button>(settings, "_available").PerformClick();
+        var draft = (List<MonitorItemConfig>)Invoke(settings, "DraftItems")!;
+        Check(draft.Count(k => k.VisibleInPanel) == frame.Values.Count(p => p.Value.HasValue), "Select available only");
+        Check(config.MonitorItems.Count(x => x.VisibleInPanel) == ExampleKeys.Length, "Unsaved draft is isolated");
+        nav[0].PerformClick();
+        var size = Field<NumericUpDown>(settings, "_fontSize");
+        size.Focus();
+        size.Value = 24;
+        Pump(80);
+        Check(Field<IslandLayout>(settings, "_previewLayout").TextPx(16) == 24 && config.ExpandedFontSize == 16,
+            "Preview font is independent of live settings");
+        CaptureForm(settings, Path.Combine(dir, "settings-font.png"));
+        Field<ComboBox>(settings, "_style").SelectedIndex = 1;
+        Field<ComboBox>(settings, "_compact").SelectedIndex = 1;
+        Field<NumericUpDown>(settings, "_scale").Value = 150;
+        Field<CheckBox>(settings, "_animate").Checked = false;
+        Field<CheckBox>(settings, "_edge").Checked = false;
+        Field<CheckBox>(settings, "_pin").Checked = true;
+        Check(!Field<CheckBox>(settings, "_edge").Enabled, "Pinning disables edge control without losing preference");
+        Field<Button>(settings, "_apply").PerformClick();
+        Pump(200);
+        var saved = SettingsHelper.Load();
+        Check(!saved.FloatBarSingleRow && saved.FloatBarMinimal && saved.FloatBarScale == 150, "Settings persisted");
+        Check(saved.ExpandedFontSize == 24 && config.ExpandedFontSize == 24, "Expanded type persists");
+        Check(!saved.FloatBarAnimations && !saved.HideAtEdge && saved.FloatBarPinned && opening.Value == 1, "Apply without animation");
+        layout = Field<IslandLayout>(island, "_layout");
+        if (layout.Pages.Length > 1)
+        {
+            Click(layout.Tools[IslandAction.NextPage]);
+            Check(Field<int>(island, "_page") == 1, "Click next page");
+            Invoke(island, "OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, 0, 0, 120));
+            Check(Field<int>(island, "_page") == 0, "Wheel page back");
+        }
+        CaptureForm(settings, Path.Combine(dir, "settings-expanded.png"));
+        settings.Size = settings.MinimumSize;
+        Pump(50);
+        var status = Field<Label>(settings, "_status");
+        Check(status.Text.Contains("/27") && status.Left > nav[^1].Right && status.Right <= settings.ClientSize.Width, "Status fits header");
+        for (int i = 0; i < nav.Length; i++)
+        {
+            nav[i].PerformClick();
+            Pump(50);
+            CaptureForm(settings, Path.Combine(dir, $"settings-small-{i}.png"));
+            var largest = pages[i].Controls.Cast<Control>().MaxBy(c => c.Right)!;
+            Console.WriteLine($"Page {i} client {pages[i].ClientSize} display {pages[i].DisplayRectangle} end {largest.Right} {largest.GetType().Name}");
+            Check(!pages[i].HorizontalScroll.Visible, $"Small page {i} uses available width");
+        }
+        settings.Close();
+        Pump(20);
+    }
+
+    // Exercise WM_MOUSELEAVE gaps without moving the user's physical cursor.
+    private static void EdgeInteraction()
+    {
+        var cfg = Example();
+        cfg.ExpandDelayMs = 30;
+        cfg.CollapseDelayMs = 80;
+        var pointer = Screen.PrimaryScreen!.WorkingArea.Location;
+        using var form = new FloatBarForm(cfg, useShell: false, () => pointer);
+        _ = form.Handle;
+        var layout = Field<IslandLayout>(form, "_layout");
+        var opening = Field<IslandMotion>(form, "_opening");
+        var dock = Field<IslandMotion>(form, "_dock");
+        var center = layout.Width / 2;
+        var outside = form.PointToScreen(new Point(center, layout.Height + 25));
+        void Move(int x, int y)
+        {
+            pointer = form.PointToScreen(new Point(x, y));
+            Invoke(form, "OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, x, y, 0));
+        }
+        void Leave()
+        {
+            pointer = outside;
+            Invoke(form, "OnMouseLeave", EventArgs.Empty);
+        }
+        bool Hit(int x, int y) => (bool)Invoke(form, "HitSurface", new Point(x, y))!;
+        bool AtEdge() => dock.Value == 1 && form.Height == layout.EdgeGrip.Height && opening.Value == 0;
+        pointer = outside;
+        Invoke(form, "OnShown", EventArgs.Empty);
+        Pump(2300, AtEdge);
+        Check(AtEdge() && form.Top == Screen.PrimaryScreen.WorkingArea.Top, "Idle startup docks at work-area edge");
+        Check(Hit(center, 0) && !Hit(center, layout.EdgeGrip.Bottom) && !Hit(layout.EdgeGrip.Left - 1, 0) &&
+            !Hit(center, layout.Compact.Top + 8), "Hidden island never intercepts title bar clicks");
+        Move(center, 0);
+        Leave();
+        Pump(130);
+        Check(AtEdge(), "Fast pass over grip cancels reveal");
+        Move(center, 0);
+        Pump(700, () => dock.Value == 0);
+        Pump(180);
+        Check(dock.Value == 0 && opening.Value == 0 && form.Height == layout.Height, "Edge hover reveals compact readings");
+        Check(Hit(center, layout.Compact.Top + 8) && !Hit(0, 0), "Compact hit target restored");
+        pointer = outside; // No mouse leave message is generated above the transparent gap.
+        Pump(800, AtEdge);
+        Check(AtEdge(), "Leaving the transparent gap still hides the island");
+        Move(center, 0);
+        Pump(600, () => dock.Value == 0);
+        Move(center, layout.Compact.Top + 7);
+        Pump(900, () => opening.Value == 1);
+        Check(opening.Value == 1 && dock.Value == 0, "Entering compact surface expands metrics");
+        Leave();
+        Pump(900, AtEdge);
+        Check(AtEdge(), "Expanded metrics retract after leave");
+        var click = new MouseEventArgs(MouseButtons.Left, 1, center, 0, 0);
+        pointer = form.PointToScreen(new Point(center, 0));
+        Invoke(form, "OnMouseDown", click);
+        Invoke(form, "OnMouseUp", click);
+        Pump(800, () => opening.Value == 1);
+        Check(opening.Value == 1 && dock.Value == 0, "Clicking the edge goes straight to full metrics");
+        cfg.FloatBarAnimations = false;
+        cfg.FloatBarPinned = true;
+        form.ApplySettingsChange();
+        Leave();
+        Pump(200);
+        Check(opening.Value == 1 && dock.Value == 0, "Pinned island stays expanded");
+        cfg.FloatBarPinned = false;
+        form.ApplySettingsChange();
+        Pump(600, AtEdge);
+        Check(AtEdge(), "Unpinning resumes hiding");
+        cfg.HideAtEdge = false;
+        form.ApplySettingsChange();
+        Pump(180);
+        Check(opening.Value == 0 && dock.Value == 0 && form.Height == layout.Height, "Disable auto-hide restores compact mode");
+        cfg.HideAtEdge = true;
+        cfg.FloatBarMinimal = true;
+        cfg.ExpandDelayMs = cfg.CollapseDelayMs = 0;
+        form.ApplySettingsChange();
+        Pump(400, AtEdge);
+        Check(AtEdge(), "Zero-delay minimal mode hides");
+        Move(center, 0);
+        Check(dock.Value == 0 && opening.Value == 0, "Zero-delay minimal reveal");
+        Move(center, layout.BarTop + 2);
+        Check(opening.Value == 1, "Zero-delay reveal expands");
+        Leave();
+        Pump(400, AtEdge);
+        Check(AtEdge(), "Zero-delay dismissal");
+    }
+
+    private static void Soak()
+    {
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        var cfg = new Settings { CollapseDelayMs = 5000 };
+        using var form = new FloatBarForm(cfg, useShell: false, () => Screen.PrimaryScreen!.WorkingArea.Location);
+        _ = form.Handle;
+        var sampler = Field<HardwareMonitor>(form, "_monitor");
+        SampleFrame? Latest() => Field<SampleFrame?>(form, "_sample");
+        Pump(25000, () => Latest()?.Sensors.Ready == true);
+        Check(Latest()?.Sensors.Ready == true, "Hardware ready");
+        var samples = new List<long>();
+        sampler.Sampled += f => { lock (samples) samples.Add(f.Timestamp); };
+        using var process = Process.GetCurrentProcess();
+        uint baseline = GetGuiResources(process.Handle, 0);
+        var watch = Stopwatch.StartNew();
+        for (int turn = 0; turn < 12; turn++)
+        {
+            cfg.FloatBarPinned = turn % 3 != 0;
+            cfg.FloatBarScale = new[] { 100, 125, 150, 100 }[turn % 4];
+            cfg.FloatBarSingleRow = turn % 2 == 0;
+            form.ApplySettingsChange();
+            if (!cfg.FloatBarPinned) form.Collapse();
+            Pump(400);
+            if (turn % 3 == 2) Invoke(form, "ToggleDetail", "CPU.Load");
+            Pump(7100);
+            if (turn % 4 == 3)
+                Console.WriteLine($"Retained managed heap {GC.GetTotalMemory(true) / 1048576d:F2} MiB");
+            process.Refresh();
+            var latest = Latest()!;
+            Check(SamplingClock.Milliseconds - latest.Timestamp < 1000, "UI receives fresh readings");
+            Check(latest.Values.Count == 12, "Default keys");
+            Console.WriteLine($"t={watch.Elapsed.TotalSeconds,5:F1}s, GDI {GetGuiResources(process.Handle, 0)}, " +
+                $"private {process.PrivateMemorySize64 / 1048576d,5:F1} MiB, {latest.Values.Count(v=>v.Value.HasValue)}/12 available");
+        }
+        var history = Field<Dictionary<string, MetricHistory>>(form, "_history");
+        Check(history.Count == 12 && history.Values.All(h => h.Count is > 520 and <= 640), "Rolling minute remains bounded");
+        Check(GetGuiResources(process.Handle, 0) <= baseline + 12, "GDI handle count bounded");
+        long[] times;
+        lock (samples) times = samples.ToArray();
+        Stats("Soak interval", times.Zip(times.Skip(1), (a,b) => (double)(b - a)));
+        Check(times.Length >= watch.Elapsed.TotalSeconds * 9.5, "Live UI maintains sampling cadence");
+    }
+
+    private static void CaptureForm(Form form, string path)
+    {
+        using var image = new Bitmap(form.Width, form.Height, PixelFormat.Format32bppArgb);
+        form.DrawToBitmap(image, new Rectangle(Point.Empty, form.Size));
+        image.Save(path, ImageFormat.Png);
+    }
+}

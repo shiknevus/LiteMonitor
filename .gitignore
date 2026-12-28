@@ -1,0 +1,16 @@
+# .NET / IDE
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+TestResults/
+artifacts/
+
+# Local portable app data
+settings.json
+settings.json.bak
+settings.json.tmp
+TrafficHistory.json*
+LiteMonitor_Error.log
+LiteMonitor_Diagnostics.txt

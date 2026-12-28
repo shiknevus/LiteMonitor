@@ -1,498 +1,537 @@
-using System;
-using System.Collections.Generic;
-using System.Drawing;
-using System.Linq;
-using System.Windows.Forms;
+using System.Globalization;
 using LiteMonitor.src.Core;
 using LiteMonitor.src.SystemServices;
 
-namespace LiteMonitor.src.UI
+namespace LiteMonitor.src.UI;
+
+/// <summary>Edits a private draft. Only Apply/OK publish a new sampling plan.</summary>
+public sealed partial class SettingsForm : Form
 {
-    public class SettingsForm : Form
+    private static readonly int[] Intervals = [100, 200, 250, 500, 1000, 1500, 2000, 5000];
+    private static readonly Color Ink = Color.FromArgb(30, 39, 56);
+    private static readonly Color Secondary = Color.FromArgb(80, 98, 119);
+    private static readonly Color Link = Color.FromArgb(31, 85, 196);
+    private static readonly Color Tint = Color.FromArgb(230, 238, 255);
+    private static readonly Color Light = Color.FromArgb(243, 246, 250);
+    private readonly Settings _cfg;
+    private readonly Panel[] _pages = new Panel[4];
+    private readonly Button[] _navigation = new Button[4];
+    private readonly Label _status = new();
+    private readonly Button _ok = ButtonFor("确定", 88, primary: true);
+    private readonly Button _apply = ButtonFor("应用", 88);
+    private readonly Button _cancel = ButtonFor("取消", 88);
+    private readonly CheckBox _pin = Check("固定展开");
+    private readonly CheckBox _animate = Check("平滑动画");
+    private readonly CheckBox _edge = Check("贴边自动隐藏");
+    private readonly CheckBox _hide = Check("全屏时隐藏");
+    private readonly CheckBox _boot = Check("开机启动此版本");
+    private readonly CheckBox _smb = Check("今日流量中扣除估算的 SMB 局域网流量");
+    private readonly ComboBox _style = Combo(), _compact = Combo(), _left = Combo(), _right = Combo();
+    private readonly ComboBox _position = Combo(), _display = Combo(), _memory = Combo(), _interval = Combo();
+    private readonly ComboBox _gpu = Combo(), _disk = Combo(), _network = Combo();
+    private readonly NumericUpDown _scale = Number(80, 180, 5);
+    private readonly NumericUpDown _fontSize = Number(Settings.MinExpandedFont, Settings.MaxExpandedFont, 1);
+    private readonly NumericUpDown _enter = Number(0, 1500, 20);
+    private readonly NumericUpDown _leave = Number(0, 5000, 50);
+    private readonly Label _hardware = new();
+    private readonly Panel _preview = new PreviewPanel();
+    private SampleFrame? _frame;
+    private SensorStatus? _lastStatus;
+    private string[]? _networks;
+    private string? _selectedNetwork;
+    private bool _bootInitial, _saving, _loading;
+    private int _activePage, _previewPage;
+    private bool _previewOpen;
+    private long _lastDraw;
+    private IslandLayout? _previewLayout;
+    private IslandRenderer? _previewRenderer;
+    private Bitmap? _previewImage;
+    private readonly record struct Option(string Text, string Value)
     {
-        private readonly Settings _cfg;
+        public override string ToString() => Text;
+    }
 
-        private TabControl _tabCtrl = new();
-        private TabPage _tabMonitor = new();
-        private TabPage _tabGeneral = new();
+    public SettingsForm(Settings config)
+    {
+        _cfg = config;
+        _loading = true;
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Font = new Font("Microsoft YaHei UI", 9.5f);
+        Text = "LiteMonitor  ·  胶囊灵动岛";
+        Icon = Program.AppIcon;
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(762, 632);
+        MinimumSize = new Size(640, 480);
+        BackColor = Color.White;
+        ForeColor = Ink;
 
-        private CheckedListBox _clbItems = new();
-        private Button _btnUp = new();
-        private Button _btnDown = new();
-        private Button _btnDefault = new();
-
-        private CheckBox _chkAutoStart = new();
-        private CheckBox _chkPinned = new();
-        private ComboBox _cbPosition = new();
-        private ComboBox _cbInterval = new();
-
-        private TabPage _tabColor = new();
-        private readonly Button[] _btnColors = { new(), new(), new() }; // 绿/黄/红
-        private readonly NumericUpDown[] _numWarn = new NumericUpDown[ThresholdRows.Length];
-        private readonly NumericUpDown[] _numCrit = new NumericUpDown[ThresholdRows.Length];
-
-        private static readonly (string Name, Func<ThresholdsSet, ValueRange> Pick)[] ThresholdRows =
+        var nav = new Panel { Dock = DockStyle.Top, Width = ClientSize.Width, Height = 58, BackColor = Light };
+        string[] titles = ["灵动岛", "监控项", "硬件来源", "颜色与阈值"];
+        for (int i = 0; i < titles.Length; i++)
         {
-            ("CPU/GPU/内存 占用 (%)", t => t.Load),
-            ("温度 (℃)", t => t.Temp),
-            ("磁盘读写 (MB/s)", t => t.DiskIOMB),
-            ("网络上传 (MB/s)", t => t.NetUpMB),
-            ("网络下载 (MB/s)", t => t.NetDownMB),
-            ("今日上传 (MB)", t => t.DataUpMB),
-            ("今日下载 (MB)", t => t.DataDownMB),
+            int index = i;
+            var button = _navigation[i] = ButtonFor(titles[i], 102);
+            button.Location = new Point(14 + i * 108, 12);
+            button.Click += (_, _) => SelectPage(index);
+            nav.Controls.Add(button);
+
+            var page = _pages[i] = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Visible = false };
+            Controls.Add(page);
+        }
+        _status.TextAlign = ContentAlignment.MiddleRight;
+        _status.ForeColor = Secondary;
+        _status.Text = "正在检测硬件…";
+        _status.SetBounds(445, 12, nav.Width - 463, 34);
+        _status.Anchor = AnchorStyles.Top | AnchorStyles.Right | AnchorStyles.Left;
+        _status.AutoEllipsis = true;
+        nav.Controls.Add(_status);
+
+        BuildIsland(_pages[0]);
+        BuildMetrics(_pages[1]);
+        BuildDevices(_pages[2]);
+        BuildThresholds(_pages[3]);
+        foreach (int i in new[] { 0, 2, 3 }) FitColumns(_pages[i]);
+
+        var bottom = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 62,
+            BackColor = Light, Padding = new Padding(16, 11, 16, 8)
         };
-
-        private Button _btnOk = new();
-        private Button _btnCancel = new();
-        private Button _btnApply = new();
-
-        private class ItemEntry
+        bottom.Controls.AddRange([_ok, _cancel, _apply]);
+        _ok.Click += async (_, _) => await SaveAsync(close: true);
+        _apply.Click += async (_, _) => await SaveAsync(close: false);
+        _cancel.Click += (_, _) => Close();
+        AcceptButton = _ok;
+        CancelButton = _cancel;
+        Controls.Add(nav);
+        Controls.Add(bottom);
+        LoadDraft();
+        _loading = false;
+        SelectPage(0);
+        ResumeLayout(true);
+        Shown += async (_, _) =>
         {
-            public string Key { get; set; } = "";
-            public string Name { get; set; } = "";
-            public bool Visible { get; set; } = true;
-            public override string ToString() => $"{Name} ({Key})";
-        }
-
-        private List<ItemEntry> _itemList = new();
-
-        private static IReadOnlyDictionary<string, string> KeyFriendlyNames => MetricLabelResolver.FriendlyNames;
-
-        public SettingsForm(Settings cfg)
-        {
-            _cfg = cfg ?? throw new ArgumentNullException(nameof(cfg));
-
-            InitializeUI();
-            LoadData();
-        }
-
-        private void InitializeUI()
-        {
-            this.AutoScaleDimensions = new SizeF(96F, 96F);
-            this.AutoScaleMode = AutoScaleMode.Dpi;
-            this.Text = "LiteMonitor 设置";
-            try { this.Icon = Properties.Resources.AppIcon; } catch { }
-            this.Size = new Size(580, 560);
-            this.MinimumSize = new Size(500, 450);
-            this.StartPosition = FormStartPosition.CenterScreen;
-            this.FormBorderStyle = FormBorderStyle.FixedDialog;
-            this.MaximizeBox = false;
-            this.MinimizeBox = false;
-            this.ShowInTaskbar = true;
-            this.Font = new Font("Microsoft YaHei UI", 9F);
-            this.BackColor = Color.FromArgb(245, 245, 247);
-
-            // TabControl
-            _tabCtrl.Dock = DockStyle.Fill;
-            _tabCtrl.Padding = new Point(12, 6);
-
-            // Tab 1: 监控项设置
-            _tabMonitor.Text = "📊 监控项显示";
-            _tabMonitor.BackColor = Color.White;
-            _tabMonitor.Padding = new Padding(12);
-
-            var pnlMonitorTop = new Panel { Dock = DockStyle.Top, Height = 36, BackColor = Color.Transparent };
-            var lblHint = new Label
-            {
-                Text = "请勾选需要在悬浮窗上显示的监控项，可使用右侧按钮调整显示顺序：",
-                AutoSize = true,
-                Location = new Point(0, 8),
-                ForeColor = Color.FromArgb(80, 80, 80)
-            };
-            pnlMonitorTop.Controls.Add(lblHint);
-
-            _clbItems.Dock = DockStyle.Fill;
-            _clbItems.CheckOnClick = true;
-            _clbItems.Font = new Font("Microsoft YaHei UI", 9.5F);
-            _clbItems.IntegralHeight = false;
-
-            var pnlMonitorRight = new Panel { Dock = DockStyle.Right, Width = 110, Padding = new Padding(10, 0, 0, 0) };
-            _btnUp.Text = "▲ 上移";
-            _btnUp.Size = new Size(95, 32);
-            _btnUp.Location = new Point(10, 0);
-            _btnUp.Click += (_, __) => MoveItem(-1);
-
-            _btnDown.Text = "▼ 下移";
-            _btnDown.Size = new Size(95, 32);
-            _btnDown.Location = new Point(10, 40);
-            _btnDown.Click += (_, __) => MoveItem(1);
-
-            _btnDefault.Text = "恢复默认";
-            _btnDefault.Size = new Size(95, 32);
-            _btnDefault.Location = new Point(10, 95);
-            _btnDefault.Click += (_, __) => RestoreDefaultItems();
-
-            pnlMonitorRight.Controls.AddRange(new Control[] { _btnUp, _btnDown, _btnDefault });
-
-            _tabMonitor.Controls.Add(_clbItems);
-            _tabMonitor.Controls.Add(pnlMonitorRight);
-            _tabMonitor.Controls.Add(pnlMonitorTop);
-
-            // Tab 2: 常规设置
-            _tabGeneral.Text = "⚙ 常规设置";
-            _tabGeneral.BackColor = Color.White;
-            _tabGeneral.Padding = new Padding(16);
-
-            // Group 1: 开机自启
-            var gbBoot = new GroupBox
-            {
-                Text = " 开机自启 ",
-                Location = new Point(16, 16),
-                Size = new Size(515, 75),
-                ForeColor = Color.FromArgb(50, 50, 50)
-            };
-            _chkAutoStart.Text = "开机自动启动 LiteMonitor (使用系统计划任务最高权限)";
-            _chkAutoStart.AutoSize = true;
-            _chkAutoStart.Location = new Point(20, 30);
-            gbBoot.Controls.Add(_chkAutoStart);
-
-            // Group 2: 悬浮窗设置
-            var gbBar = new GroupBox
-            {
-                Text = " 悬浮窗行为 ",
-                Location = new Point(16, 105),
-                Size = new Size(515, 170),
-                ForeColor = Color.FromArgb(50, 50, 50)
-            };
-
-            _chkPinned.Text = "固定展开悬浮窗（鼠标离开时不自动折叠）";
-            _chkPinned.AutoSize = true;
-            _chkPinned.Location = new Point(20, 30);
-
-            var lblPos = new Label { Text = "默认停靠位置：", Location = new Point(20, 72), AutoSize = true };
-            _cbPosition.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cbPosition.Items.AddRange(new object[] { "顶部居中 (推荐)", "顶部靠左", "顶部靠右" });
-            _cbPosition.Location = new Point(140, 68);
-            _cbPosition.Width = 180;
-
-            var lblInterval = new Label { Text = "刷新采集频率：", Location = new Point(20, 115), AutoSize = true };
-            _cbInterval.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cbInterval.Items.AddRange(new object[] { "500 毫秒 (快速)", "1000 毫秒 (标准)", "1500 毫秒", "2000 毫秒 (节能)" });
-            _cbInterval.Location = new Point(140, 112);
-            _cbInterval.Width = 180;
-
-            gbBar.Controls.AddRange(new Control[] { _chkPinned, lblPos, _cbPosition, lblInterval, _cbInterval });
-
-            _tabGeneral.Controls.AddRange(new Control[] { gbBoot, gbBar });
-
-            InitColorTab();
-
-            _tabCtrl.TabPages.Add(_tabMonitor);
-            _tabCtrl.TabPages.Add(_tabGeneral);
-            _tabCtrl.TabPages.Add(_tabColor);
-
-            // Bottom Buttons
-            var pnlBottom = new Panel
-            {
-                Dock = DockStyle.Bottom,
-                Height = 52,
-                BackColor = Color.FromArgb(240, 240, 242),
-                Padding = new Padding(0, 10, 16, 10)
-            };
-
-            _btnOk.Text = "确定";
-            _btnOk.Size = new Size(82, 32);
-            _btnOk.Location = new Point(300, 10);
-            _btnOk.BackColor = Color.FromArgb(0, 120, 215);
-            _btnOk.ForeColor = Color.White;
-            _btnOk.FlatStyle = FlatStyle.Flat;
-            _btnOk.Click += (_, __) => { SaveSettings(); this.Close(); };
-
-            _btnCancel.Text = "取消";
-            _btnCancel.Size = new Size(82, 32);
-            _btnCancel.Location = new Point(390, 10);
-            _btnCancel.Click += (_, __) => this.Close();
-
-            _btnApply.Text = "应用";
-            _btnApply.Size = new Size(82, 32);
-            _btnApply.Location = new Point(480, 10);
-            _btnApply.Click += (_, __) => SaveSettings();
-
-            pnlBottom.Controls.AddRange(new Control[] { _btnOk, _btnCancel, _btnApply });
-
-            this.Controls.Add(_tabCtrl);
-            this.Controls.Add(pnlBottom);
-        }
-
-        private void InitColorTab()
-        {
-            _tabColor.Text = "🎨 颜色与阈值";
-            _tabColor.BackColor = Color.White;
-            _tabColor.Padding = new Padding(16);
-
-            var gbColor = new GroupBox
-            {
-                Text = " 数值颜色 (单位固定白色) ",
-                Location = new Point(16, 16),
-                Size = new Size(515, 70),
-                ForeColor = Color.FromArgb(50, 50, 50)
-            };
-            string[] names = { "正常", "警告", "严重" };
-            for (int i = 0; i < 3; i++)
-            {
-                var lbl = new Label { Text = names[i], AutoSize = true, Location = new Point(20 + i * 165, 32) };
-                var btn = _btnColors[i];
-                btn.Size = new Size(80, 26);
-                btn.Location = new Point(65 + i * 165, 27);
-                btn.FlatStyle = FlatStyle.Flat;
-                btn.Click += (_, __) => PickColor(btn);
-                gbColor.Controls.Add(lbl);
-                gbColor.Controls.Add(btn);
-            }
-
-            var gbTh = new GroupBox
-            {
-                Text = " 阈值 (达到即变色) ",
-                Location = new Point(16, 98),
-                Size = new Size(515, 320),
-                ForeColor = Color.FromArgb(50, 50, 50)
-            };
-            gbTh.Controls.Add(new Label { Text = "指标", AutoSize = true, Location = new Point(20, 26) });
-            gbTh.Controls.Add(new Label { Text = "警告 ≥", AutoSize = true, Location = new Point(240, 26) });
-            gbTh.Controls.Add(new Label { Text = "严重 ≥", AutoSize = true, Location = new Point(360, 26) });
-
-            for (int i = 0; i < ThresholdRows.Length; i++)
-            {
-                int y = 52 + i * 30;
-                gbTh.Controls.Add(new Label { Text = ThresholdRows[i].Name, AutoSize = true, Location = new Point(20, y + 3) });
-                _numWarn[i] = NewNum(new Point(240, y));
-                _numCrit[i] = NewNum(new Point(360, y));
-                gbTh.Controls.Add(_numWarn[i]);
-                gbTh.Controls.Add(_numCrit[i]);
-            }
-
-            var lblNote = new Label
-            {
-                Text = "频率/功耗/转速/FPS 按历史最大值的 80%/90% 判定；电池电量反向 (≤60 警告，≤20 严重)。",
-                AutoSize = false,
-                Size = new Size(370, 40),
-                Location = new Point(20, 52 + ThresholdRows.Length * 30 + 4),
-                ForeColor = Color.FromArgb(110, 110, 110)
-            };
-            var btnReset = new Button { Text = "恢复默认", Size = new Size(95, 30), Location = new Point(400, 270) };
-            btnReset.Click += (_, __) => LoadColorTab(new Settings());
-            gbTh.Controls.Add(lblNote);
-            gbTh.Controls.Add(btnReset);
-
-            _tabColor.Controls.AddRange(new Control[] { gbColor, gbTh });
-        }
-
-        private static NumericUpDown NewNum(Point loc) => new()
-        {
-            Location = loc,
-            Width = 90,
-            DecimalPlaces = 1,
-            Minimum = 0,
-            Maximum = 1000000,
-            Increment = 1
+            var enabled = await Task.Run(AutoStart.IsEnabled);
+            if (IsDisposed) return;
+            _boot.Checked = _bootInitial = enabled;
+            _boot.Enabled = true;
         };
+    }
 
-        private static void PickColor(Button btn)
+    private void SelectPage(int index)
+    {
+        _activePage = index;
+        for (int i = 0; i < _pages.Length; i++)
         {
-            using var dlg = new ColorDialog { Color = btn.BackColor, FullOpen = true };
-            if (dlg.ShowDialog() == DialogResult.OK) btn.BackColor = dlg.Color;
+            bool active = index == i;
+            _pages[i].Visible = active;
+            var nav = _navigation[i];
+            nav.BackColor = active ? Tint : Light;
+            nav.ForeColor = active ? Link : Secondary;
+            nav.FlatAppearance.BorderSize = 0;
         }
+        if (index == 1) RefreshMetricRows();
+        if (index == 0) RebuildPreview();
+    }
 
-        private void LoadColorTab(Settings src)
+    // Horizontal measures are fractions of the design viewport. Keep the
+    // native DPI-scaled height, font and checkboxes when the window narrows.
+    private void FitColumns(Panel page)
+    {
+        var columns = page.Controls.Cast<Control>().Select(c => (Control: c, c.Left, c.Width)).ToArray();
+        bool fitting = false;
+        void Fit(object? sender, EventArgs e)
         {
-            _btnColors[0].BackColor = Settings.ParseColor(src.ColorSafe, Settings.DefaultColorSafe);
-            _btnColors[1].BackColor = Settings.ParseColor(src.ColorWarn, Settings.DefaultColorWarn);
-            _btnColors[2].BackColor = Settings.ParseColor(src.ColorCrit, Settings.DefaultColorCrit);
-
-            for (int i = 0; i < ThresholdRows.Length; i++)
+            if (_loading || fitting || !page.Visible || page.ClientSize.Width < 300) return;
+            fitting = true;
+            int oldWidth = _preview.Width;
+            page.SuspendLayout();
+            try
             {
-                var r = ThresholdRows[i].Pick(src.Thresholds);
-                _numWarn[i].Value = ClampNum(_numWarn[i], r.Warn);
-                _numCrit[i].Value = ClampNum(_numCrit[i], r.Crit);
-            }
-        }
-
-        private static decimal ClampNum(NumericUpDown n, double v) =>
-            Math.Clamp((decimal)v, n.Minimum, n.Maximum);
-
-        private void LoadData()
-        {
-            LoadColorTab(_cfg);
-
-            // AutoStart
-            _chkAutoStart.Checked = AutoStart.IsEnabled();
-
-            // Pinned
-            _chkPinned.Checked = _cfg.FloatBarPinned;
-
-            // Position
-            string pos = _cfg.FloatBarPosition?.ToLowerInvariant() ?? "top_center";
-            if (pos == "custom")
-            {
-                // 拖动得到的自定义位置，避免点确定时被重置为居中
-                _cbPosition.Items.Add("自定义 (拖动后的位置)");
-                _cbPosition.SelectedIndex = 3;
-            }
-            else if (pos == "top_left") _cbPosition.SelectedIndex = 1;
-            else if (pos == "top_right") _cbPosition.SelectedIndex = 2;
-            else _cbPosition.SelectedIndex = 0;
-
-            // Interval
-            int ms = _cfg.RefreshMs;
-            if (ms <= 600) _cbInterval.SelectedIndex = 0;
-            else if (ms <= 1200) _cbInterval.SelectedIndex = 1;
-            else if (ms <= 1700) _cbInterval.SelectedIndex = 2;
-            else _cbInterval.SelectedIndex = 3;
-
-            // Items
-            _itemList.Clear();
-            var sorted = _cfg.MonitorItems.OrderBy(x => x.SortIndex).ToList();
-            foreach (var item in sorted)
-            {
-                string name = KeyFriendlyNames.TryGetValue(item.Key, out var friendly) ? friendly : item.Key;
-                _itemList.Add(new ItemEntry
+                float factor = page.ClientSize.Width / 762f;
+                foreach (var (control, left, width) in columns)
                 {
-                    Key = item.Key,
-                    Name = name,
-                    Visible = item.VisibleInPanel
-                });
-            }
-
-            // Append any missing items from dictionary
-            foreach (var kv in KeyFriendlyNames)
-            {
-                if (!_itemList.Any(x => x.Key.Equals(kv.Key, StringComparison.OrdinalIgnoreCase)))
-                {
-                    _itemList.Add(new ItemEntry
-                    {
-                        Key = kv.Key,
-                        Name = kv.Value,
-                        Visible = false
-                    });
+                    control.Left = (int)Math.Round(left * factor);
+                    if (control is not CheckBox) control.Width = (int)Math.Round(width * factor);
                 }
             }
-
-            RenderItemsList();
+            finally
+            {
+                page.ResumeLayout(true);
+                fitting = false;
+            }
+            if (page.HorizontalScroll.Visible)
+                page.BeginInvoke(() => { if (!page.IsDisposed) page.PerformLayout(); });
+            if (oldWidth != _preview.Width) RebuildPreview();
         }
+        page.ClientSizeChanged += Fit;
+        page.VisibleChanged += Fit;
+    }
 
-        private void RenderItemsList(int selectIndex = -1)
+    private static Button ButtonFor(string text, int width, bool primary = false)
+    {
+        var button = new Button
         {
-            _clbItems.BeginUpdate();
-            _clbItems.Items.Clear();
+            Text = text, Size = new Size(width, 34), FlatStyle = FlatStyle.Flat,
+            BackColor = primary ? Link : Color.White, ForeColor = primary ? Color.White : Ink,
+            Cursor = Cursors.Hand, UseVisualStyleBackColor = false
+        };
+        button.FlatAppearance.BorderSize = primary ? 0 : 1;
+        button.FlatAppearance.BorderColor = Color.FromArgb(207, 216, 228);
+        return button;
+    }
 
-            for (int i = 0; i < _itemList.Count; i++)
-            {
-                _clbItems.Items.Add(_itemList[i], _itemList[i].Visible);
-            }
+    private static CheckBox Check(string text) => new() { Text = text, AutoSize = true, Cursor = Cursors.Hand };
+    private static ComboBox Combo() => new() { DropDownStyle = ComboBoxStyle.DropDownList, IntegralHeight = false, DropDownHeight = 310 };
+    private static NumericUpDown Number(decimal low, decimal high, decimal increment) =>
+        new() { Minimum = low, Maximum = high, Increment = increment, TextAlign = HorizontalAlignment.Center };
 
-            if (selectIndex >= 0 && selectIndex < _clbItems.Items.Count)
-            {
-                _clbItems.SelectedIndex = selectIndex;
-            }
+    private static Label LabelAt(Control parent, string text, int x, int y, int width, int height = 28, bool heading = false)
+    {
+        var label = new Label
+        {
+            Text = text, ForeColor = heading ? Ink : Secondary, TextAlign = ContentAlignment.MiddleLeft,
+            Location = new Point(x, y), Size = new Size(width, height)
+        };
+        if (heading) label.Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
+        parent.Controls.Add(label);
+        return label;
+    }
 
-            _clbItems.EndUpdate();
+    private static void Place(Control parent, Control control, int x, int y, int width = 0)
+    {
+        control.Location = new Point(x, y);
+        if (width > 0) control.Width = width;
+        parent.Controls.Add(control);
+    }
+
+    private static void Row(Control page, string name, Control field, int x, int y, int width = 218)
+    {
+        LabelAt(page, name, x, y - 2, 119);
+        field.AccessibleName = name;
+        Place(page, field, x + 120, y, width);
+    }
+
+    private void BuildIsland(Panel page)
+    {
+        _preview.SetBounds(22, 14, 714, 112);
+        _preview.BackColor = Color.FromArgb(228, 235, 244);
+        _preview.Paint += DrawPreview;
+        _preview.Cursor = Cursors.Hand;
+        _preview.MouseEnter += (_, _) => { _previewOpen = true; _preview.Invalidate(); };
+        _preview.MouseLeave += (_, _) => { _previewOpen = false; _preview.Invalidate(); };
+        _preview.Click += (_, _) =>
+        {
+            if (_previewLayout == null) return;
+            _previewPage = (_previewPage + 1) % _previewLayout.Pages.Length;
+            _preview.Invalidate();
+        };
+        page.Controls.Add(_preview);
+        _style.Items.AddRange(["单行胶囊", "双行胶囊 · 显示名称"]);
+        _compact.Items.AddRange(["双指标胶囊", "极简胶囊"]);
+        _position.Items.AddRange(["顶部居中", "顶部靠左", "顶部靠右"]);
+        foreach (var (key, name, _, _) in MetricLabelResolver.Items)
+        {
+            _left.Items.Add(new Option(name, key));
+            _right.Items.Add(new Option(name, key));
         }
+        _memory.Items.AddRange(["百分比", "已用容量"]);
+        foreach (int ms in Intervals.Append(_cfg.RefreshMs).Distinct().Order())
+            _interval.Items.Add(new Option(ms + (ms == 100 ? " ms · 实时" : " ms"), ms.ToString(CultureInfo.InvariantCulture)));
 
-        private void MoveItem(int direction)
+        LabelAt(page, "胶囊外观", 24, 133, 100, heading: true);
+        LabelAt(page, "悬停预览展开，单击预览翻页", 144, 133, 250);
+        Row(page, "展开样式", _style, 24, 167);
+        Row(page, "展开字号 (px)", _fontSize, 24, 212);
+        Row(page, "收起样式", _compact, 24, 257);
+        Row(page, "左侧指标", _left, 24, 302);
+        Row(page, "右侧指标", _right, 24, 347);
+        Row(page, "界面缩放 (%)", _scale, 24, 392);
+        Row(page, "显存格式", _memory, 24, 437);
+
+        LabelAt(page, "显示与交互", 397, 133, 300, heading: true);
+        Row(page, "刷新间隔", _interval, 397, 167);
+        Row(page, "显示器", _display, 397, 212);
+        Row(page, "停靠位置", _position, 397, 257);
+        Row(page, "悬停展开 (ms)", _enter, 397, 302);
+        Row(page, "离开收起 (ms)", _leave, 397, 347);
+        Place(page, _pin, 397, 395);
+        Place(page, _animate, 509, 395);
+        Place(page, _hide, 620, 395);
+        _boot.Enabled = false;
+        Place(page, _boot, 397, 474);
+        Place(page, _edge, 397, 438);
+        LabelAt(page, "指向顶边唤出，下移展开", 541, 430, 207, 36);
+        LabelAt(page, "展开时按 Ctrl + 滚轮可调字号", 24, 469, 344);
+
+        _style.SelectedIndexChanged += (_, _) => RebuildPreview();
+        _fontSize.ValueChanged += (_, _) => RebuildPreview();
+        _fontSize.Enter += (_, _) => _preview.Invalidate();
+        _fontSize.Leave += (_, _) => _preview.Invalidate();
+        _scale.ValueChanged += (_, _) => RebuildPreview();
+        _compact.SelectedIndexChanged += (_, _) => RebuildPreview();
+        _left.SelectedIndexChanged += (_, _) => RebuildPreview();
+        _right.SelectedIndexChanged += (_, _) => RebuildPreview();
+        _memory.SelectedIndexChanged += (_, _) => RebuildPreview();
+        _pin.CheckedChanged += (_, _) =>
         {
-            int idx = _clbItems.SelectedIndex;
-            if (idx < 0) return;
+            _edge.Enabled = _enter.Enabled = _leave.Enabled = !_pin.Checked;
+            RebuildPreview();
+        };
+    }
 
-            int target = idx + direction;
-            if (target < 0 || target >= _itemList.Count) return;
+    private void BuildDevices(Panel page)
+    {
+        LabelAt(page, "数据来源", 24, 16, 300, heading: true);
+        _hardware.SetBounds(24, 52, 706, 56);
+        _hardware.ForeColor = Secondary;
+        _hardware.Text = "正在检测传感器…";
+        page.Controls.Add(_hardware);
+        Row(page, "显卡", _gpu, 24, 124, 569);
+        Row(page, "网卡", _network, 24, 172, 569);
+        Row(page, "磁盘", _disk, 24, 220, 569);
+        Place(page, _smb, 24, 270);
+        LabelAt(page, "自动模式统计所有磁盘的读写速度，温度取选中的单块磁盘。指定磁盘后，读写和温度都来自该盘。", 24, 310, 690, 50);
+        LabelAt(page, "没有读数的项目会显示为 —，具体原因见“监控项”。重连设备后可重新检测硬件。", 24, 365, 690, 44);
+        var refresh = ButtonFor("重新检测硬件", 158);
+        refresh.Click += (_, _) =>
+        {
+            _hardware.Text = "正在重新检测硬件…";
+            _lastStatus = null;
+            FloatBarForm.Instance?.RefreshHardware();
+        };
+        Place(page, refresh, 24, 428);
+    }
 
-            // Sync checked state first
-            _itemList[idx].Visible = _clbItems.GetItemChecked(idx);
-            _itemList[target].Visible = _clbItems.GetItemChecked(target);
+    private void LoadDraft()
+    {
+        _style.SelectedIndex = _cfg.FloatBarSingleRow ? 0 : 1;
+        _compact.SelectedIndex = _cfg.FloatBarMinimal ? 1 : 0;
+        Choose(_left, _cfg.CompactLeft);
+        Choose(_right, _cfg.CompactRight);
+        Choose(_interval, _cfg.RefreshMs.ToString(CultureInfo.InvariantCulture));
+        _scale.Value = _cfg.FloatBarScale;
+        _fontSize.Value = _cfg.ExpandedFontSize;
+        _enter.Value = _cfg.ExpandDelayMs;
+        _leave.Value = _cfg.CollapseDelayMs;
+        _memory.SelectedIndex = _cfg.MemoryDisplayMode == 1 ? 1 : 0;
+        _animate.Checked = _cfg.FloatBarAnimations;
+        _edge.Checked = _cfg.HideAtEdge;
+        _hide.Checked = _cfg.HideInFullscreen;
+        _smb.Checked = _cfg.IgnoreSmbTraffic;
+        SyncPosition();
+        BindDevices(_gpu, [], _cfg.PreferredGpu);
+        BindDevices(_network, [], _cfg.PreferredNetwork);
+        BindDevices(_disk, [], _cfg.PreferredDisk);
+        SetMetricRows(_cfg);
+        LoadColors(_cfg);
+    }
 
-            var tmp = _itemList[idx];
-            _itemList[idx] = _itemList[target];
-            _itemList[target] = tmp;
+    internal void SyncFontSize() => _fontSize.Value = _cfg.ExpandedFontSize;
 
-            RenderItemsList(target);
+    internal void SyncPosition()
+    {
+        _pin.Checked = _cfg.FloatBarPinned;
+        if (_cfg.FloatBarPosition == "custom" && _position.Items.Count == 3) _position.Items.Add("保留拖动位置");
+        if (_cfg.FloatBarPosition != "custom" && _position.Items.Count == 4) _position.Items.RemoveAt(3);
+        _position.SelectedIndex = _cfg.FloatBarPosition switch
+        {
+            "top_left" => 1, "top_right" => 2, "custom" => 3, _ => 0
+        };
+        _display.Items.Clear();
+        int index = 1;
+        foreach (var screen in Screen.AllScreens)
+        {
+            string name = $"{index++} · {screen.Bounds.Width} × {screen.Bounds.Height}" + (screen.Primary ? " 主屏" : "");
+            _display.Items.Add(new Option(name, screen.DeviceName));
         }
+        Choose(_display, IslandDesktop.ScreenFor(_cfg).DeviceName);
+    }
 
-        private void RestoreDefaultItems()
+    internal void UpdateReadings(SampleFrame frame)
+    {
+        if (!frame.Plan.InspectAll || IsDisposed) return;
+        _frame = frame;
+        if (frame.Timestamp - _lastDraw < 450 && _lastStatus == frame.Sensors) return;
+        _lastDraw = frame.Timestamp;
+        int valid = frame.Values.Count(x => x.Value.HasValue);
+        _status.Text = $"{frame.Plan.Config.RefreshMs} ms  ·  {valid}/{frame.Values.Count} 可用";
+        if (_activePage == 0) _preview.Invalidate();
+        if (_activePage == 1) RefreshMetricRows();
+        if (_lastStatus == frame.Sensors && _networks == frame.Networks && _selectedNetwork == frame.Network) return;
+        _lastStatus = frame.Sensors;
+        _networks = frame.Networks;
+        _selectedNetwork = frame.Network;
+        var info = frame.Sensors;
+        _hardware.Text = info.Error ?? (info.Ready
+            ? $"PawnIO  {(info.PawnIo ? "已安装" : "未检测到")}     ·     {info.Gpus.Length} 张显卡     ·     {info.Disks.Length} 块磁盘     ·     {frame.Networks.Length} 张在线网卡\n当前显卡    {Dash(info.Gpu)}       当前网卡    {Dash(frame.Network)}"
+            : "正在检测硬件…");
+        if (info.Ready)
         {
-            var def = new Settings();
-            def.InitDefaultItems();
-
-            _itemList.Clear();
-            foreach (var d in def.MonitorItems.OrderBy(x => x.SortIndex))
-            {
-                string name = KeyFriendlyNames.TryGetValue(d.Key, out var friendly) ? friendly : d.Key;
-                _itemList.Add(new ItemEntry
-                {
-                    Key = d.Key,
-                    Name = name,
-                    Visible = d.VisibleInPanel
-                });
-            }
-
-            RenderItemsList();
+            BindDevices(_gpu, info.Gpus.Select(g => new Option(g.Label, g.Value)), ValueOf(_gpu));
+            BindDevices(_disk, info.Disks.Select(n => new Option(n, n)), ValueOf(_disk));
         }
+        BindDevices(_network, frame.Networks.Select(n => new Option(n, n)), ValueOf(_network));
+    }
 
-        private void SaveSettings()
+    private static string Dash(string? value) => string.IsNullOrWhiteSpace(value) ? "—" : value;
+    private static string ValueOf(ComboBox box) => box.SelectedItem is Option option ? option.Value : "";
+
+    private static void BindDevices(ComboBox box, IEnumerable<Option> options, string preferred)
+    {
+        box.BeginUpdate();
+        box.Items.Clear();
+        box.Items.Add(new Option("自动选择", ""));
+        foreach (var option in options) box.Items.Add(option);
+        if (!Choose(box, preferred))
         {
-            // 1. Sync checked state
-            for (int i = 0; i < _itemList.Count; i++)
+            int index = box.Items.Add(new Option(preferred + "（离线，暂用自动选择）", preferred));
+            box.SelectedIndex = index;
+        }
+        box.EndUpdate();
+    }
+
+    private static bool Choose(ComboBox box, string value)
+    {
+        for (int i = 0; i < box.Items.Count; i++)
+        {
+            if (box.Items[i] is not Option option || !option.Value.Equals(value, StringComparison.OrdinalIgnoreCase)) continue;
+            box.SelectedIndex = i;
+            return true;
+        }
+        box.SelectedIndex = box.Items.Count == 0 ? -1 : 0;
+        return false;
+    }
+
+    private void RebuildPreview()
+    {
+        if (_loading || IsDisposed) return;
+        _left.Enabled = _right.Enabled = _compact.SelectedIndex == 0;
+        var draft = _cfg.DeepClone();
+        draft.FloatBarScale = (int)_scale.Value;
+        draft.ExpandedFontSize = (int)_fontSize.Value;
+        draft.FloatBarMinimal = !_left.Enabled;
+        draft.CompactLeft = ValueOf(_left);
+        draft.CompactRight = ValueOf(_right);
+        draft.MemoryDisplayMode = _memory.SelectedIndex;
+        draft.FloatBarPinned = _pin.Checked;
+        draft.FloatBarSingleRow = _style.SelectedIndex == 0;
+        draft.MonitorItems = DraftItems();
+        SaveColors(draft);
+        _previewPage = 0;
+        _previewRenderer?.Dispose();
+        _previewImage?.Dispose();
+        _previewLayout = new IslandLayout(draft, Math.Max(1, _preview.Width), DeviceDpi, _preview.Height);
+        _previewRenderer = new IslandRenderer(draft, _previewLayout, new());
+        _previewImage = new Bitmap(_previewLayout.Width, _previewLayout.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        _preview.Invalidate();
+    }
+
+    private void DrawPreview(object? sender, PaintEventArgs e)
+    {
+        if (_previewRenderer == null || _previewLayout == null || _previewImage == null) return;
+        bool expanded = _previewOpen || _pin.Checked || _fontSize.ContainsFocus;
+        var r = expanded ? _previewLayout.Bar : _previewLayout.Compact;
+        _previewRenderer.Apply(_frame, _previewPage, expanded);
+        using (var g = Graphics.FromImage(_previewImage))
+            _previewRenderer.Draw(g, expanded ? 1 : 0, 0, _previewPage, default, null);
+        e.Graphics.DrawImageUnscaled(_previewImage, (_preview.Width - _previewLayout.Width) / 2,
+            (_preview.Height - r.Height) / 2 - r.Top);
+    }
+
+    private async Task SaveAsync(bool close)
+    {
+        if (_saving) return;
+        var items = DraftItems();
+        if (!items.Any(item => item.VisibleInPanel))
+        {
+            SelectPage(1);
+            MessageBox.Show(this, "请至少选择一项展开时显示的指标。", Text);
+            return;
+        }
+        if (_compact.SelectedIndex == 0 && ValueOf(_left) == ValueOf(_right))
+        {
+            SelectPage(0);
+            MessageBox.Show(this, "请为收起的胶囊选择两个不同指标。", Text);
+            return;
+        }
+        if (!ValidThresholds()) return;
+        _saving = true;
+        _apply.Enabled = _ok.Enabled = _cancel.Enabled = false;
+        try
+        {
+            if (_boot.Enabled && _boot.Checked != _bootInitial)
             {
-                _itemList[i].Visible = _clbItems.GetItemChecked(i);
+                bool enable = _boot.Checked;
+                await Task.Run(() => AutoStart.Set(enable));
+                if (IsDisposed) return;
+                _bootInitial = enable;
             }
-
-            // 2. Update _cfg.MonitorItems
-            _cfg.MonitorItems.Clear();
-            for (int i = 0; i < _itemList.Count; i++)
+            _cfg.MonitorItems = items;
+            _cfg.FloatBarPinned = _pin.Checked;
+            _cfg.FloatBarSingleRow = _style.SelectedIndex == 0;
+            _cfg.FloatBarMinimal = _compact.SelectedIndex == 1;
+            _cfg.CompactLeft = ValueOf(_left);
+            _cfg.CompactRight = ValueOf(_right);
+            _cfg.FloatBarScale = (int)_scale.Value;
+            _cfg.ExpandedFontSize = (int)_fontSize.Value;
+            _cfg.ExpandDelayMs = (int)_enter.Value;
+            _cfg.CollapseDelayMs = (int)_leave.Value;
+            _cfg.FloatBarAnimations = _animate.Checked;
+            _cfg.HideAtEdge = _edge.Checked;
+            _cfg.HideInFullscreen = _hide.Checked;
+            _cfg.MemoryDisplayMode = _memory.SelectedIndex;
+            _cfg.RefreshMs = int.Parse(ValueOf(_interval), CultureInfo.InvariantCulture);
+            _cfg.FloatBarPosition = _position.SelectedIndex switch
             {
-                _cfg.MonitorItems.Add(new MonitorItemConfig
-                {
-                    Key = _itemList[i].Key,
-                    SortIndex = i + 1,
-                    VisibleInPanel = _itemList[i].Visible
-                });
-            }
-
-            // 3. AutoStart
-            bool currentAutoStart = AutoStart.IsEnabled();
-            if (_chkAutoStart.Checked != currentAutoStart)
-            {
-                AutoStart.Set(_chkAutoStart.Checked);
-                _cfg.AutoStart = _chkAutoStart.Checked;
-            }
-
-            // 4. FloatBar options
-            _cfg.FloatBarPinned = _chkPinned.Checked;
-
-            int posIdx = _cbPosition.SelectedIndex;
-            _cfg.FloatBarPosition = posIdx switch
-            {
-                1 => "top_left",
-                2 => "top_right",
-                3 => "custom",
-                _ => "top_center"
+                1 => "top_left", 2 => "top_right", 3 => "custom", _ => "top_center"
             };
-
-            int intIdx = _cbInterval.SelectedIndex;
-            _cfg.RefreshMs = intIdx switch
-            {
-                0 => 500,
-                1 => 1000,
-                2 => 1500,
-                3 => 2000,
-                _ => 1000
-            };
-
-            // 5. 颜色与阈值
-            _cfg.ColorSafe = Settings.ToHex(_btnColors[0].BackColor);
-            _cfg.ColorWarn = Settings.ToHex(_btnColors[1].BackColor);
-            _cfg.ColorCrit = Settings.ToHex(_btnColors[2].BackColor);
-            for (int i = 0; i < ThresholdRows.Length; i++)
-            {
-                var r = ThresholdRows[i].Pick(_cfg.Thresholds);
-                r.Warn = (double)_numWarn[i].Value;
-                r.Crit = Math.Max(r.Warn, (double)_numCrit[i].Value);
-            }
-
-            _cfg.Save();
-
-            // Refresh FloatBar
+            _cfg.FloatBarScreen = ValueOf(_display);
+            _cfg.PreferredGpu = ValueOf(_gpu);
+            _cfg.PreferredNetwork = ValueOf(_network);
+            _cfg.PreferredDisk = ValueOf(_disk);
+            _cfg.IgnoreSmbTraffic = _smb.Checked;
+            SaveColors(_cfg);
+            bool persisted = _cfg.Save();
             FloatBarForm.Instance?.ApplySettingsChange();
+            if (!persisted)
+            {
+                MessageBox.Show(this, "更改已生效，但无法保存。请检查程序目录是否可写。", Text);
+                return;
+            }
+            if (close) Close();
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed) MessageBox.Show(this, ex.Message, "无法应用设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _saving = false;
+            if (!IsDisposed) _apply.Enabled = _ok.Enabled = _cancel.Enabled = true;
         }
     }
-}
 
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        RebuildPreview();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _previewRenderer?.Dispose();
+            _previewImage?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    private sealed class PreviewPanel : Panel
+    {
+        public PreviewPanel() => DoubleBuffered = true;
+    }
+}

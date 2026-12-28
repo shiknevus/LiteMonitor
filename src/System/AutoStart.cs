@@ -11,132 +11,73 @@ namespace LiteMonitor.src.SystemServices
     {
         private const string TaskName = "LiteMonitor_AutoStart";
 
+        private static string Executable => Environment.ProcessPath ?? Application.ExecutablePath;
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                var (code, xml) = Run("/Query", "/TN", TaskName, "/XML");
+                if (code != 0 || string.IsNullOrWhiteSpace(xml)) return false;
+                var task = XDocument.Parse(xml);
+                var command = task.Descendants().FirstOrDefault(x => x.Name.LocalName == "Command")?.Value.Trim().Trim('"');
+                var enabled = task.Descendants().FirstOrDefault(x => x.Name.LocalName == "Enabled" &&
+                    x.Parent?.Name.LocalName == "Settings")?.Value;
+                return string.Equals(command, Executable, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception e)
+            {
+                Debug.WriteLine(e.Message);
+                return false;
+            }
+        }
+
+        // Called only after a deliberate change in the settings dialog. A
+        // portable copy must not delete another installation's startup entry.
         public static void Set(bool enabled)
         {
-            string exePath = Process.GetCurrentProcess().MainModule!.FileName!;
+            if (IsEnabled() == enabled) return;
+            string path = Executable;
+            if (new Uri(path).IsUnc || new DriveInfo(Path.GetPathRoot(path)!).DriveType == DriveType.Network)
+                throw new InvalidOperationException("开机启动需要本地目录。");
+            if (Path.GetFileName(path).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("请直接运行 LiteMonitor.exe 后设置开机启动。");
 
-            // 1. 网络路径拦截
+            string file = Path.Combine(Path.GetTempPath(), $"LiteMonitor_{Guid.NewGuid():N}.xml");
             try
             {
-                string root = Path.GetPathRoot(exePath)!;
-                if ((!string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Network) || new Uri(exePath).IsUnc)
-                {
-                    MessageBox.Show("Windows 计划任务不支持在网络路径下运行。\n请移动到本地硬盘。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
+                if (enabled) GetTaskXml(path).Save(file);
+                var result = enabled
+                    ? Run("/Create", "/TN", TaskName, "/XML", file, "/F")
+                    : Run("/Delete", "/TN", TaskName, "/F");
+                if (result.Code != 0 || IsEnabled() != enabled)
+                    throw new InvalidOperationException($"无法更新开机启动任务，返回码 {result.Code}。");
             }
-            catch { }
-
-            if (enabled)
+            finally
             {
-                if (IsEnabledForCurrentExe(exePath)) return;
-
-                // 使用 XML 方案配置 Windows 计划任务
-                string tempXmlPath = Path.Combine(Path.GetTempPath(), $"LiteMonitor_Task_{Guid.NewGuid()}.xml");
-
-                try
-                {
-                    var doc = GetTaskXml(exePath);
-                    doc.Save(tempXmlPath);
-
-                    var startInfo = new ProcessStartInfo
-                    {
-                        FileName = "schtasks.exe",
-                        Arguments = $"/Create /TN \"{TaskName}\" /XML \"{tempXmlPath}\" /F",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    };
-
-                    using var p = Process.Start(startInfo);
-                    p?.WaitForExit();
-                    if (p != null && p.ExitCode != 0)
-                        MessageBox.Show($"创建计划任务失败 (schtasks 返回 {p.ExitCode})", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"设置失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
-                finally
-                {
-                    try
-                    {
-                        if (File.Exists(tempXmlPath)) File.Delete(tempXmlPath);
-                    }
-                    catch { }
-                }
-            }
-            else
-            {
-                // 删除计划任务
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = "schtasks.exe",
-                    Arguments = $"/Delete /TN \"{TaskName}\" /F",
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                };
-                using var p = Process.Start(startInfo);
-                p?.WaitForExit();
+                if (enabled && File.Exists(file)) File.Delete(file);
             }
         }
 
-        // 任务存在但指向别的路径(如旧版本目录)时视为未启用
-        public static bool IsEnabled() => IsEnabledForCurrentExe(Process.GetCurrentProcess().MainModule!.FileName!);
-
-        // 启动时修复：任务指向的 exe 已不存在则改指当前 exe
-        public static void RepairStalePath()
+        private static (int Code, string Output) Run(params string[] arguments)
         {
-            try
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"))
             {
-                var (exists, command, _) = QueryTask();
-                if (!exists || string.IsNullOrEmpty(command)) return;
-                string exePath = Process.GetCurrentProcess().MainModule!.FileName!;
-                if (string.Equals(command, exePath, StringComparison.OrdinalIgnoreCase) || File.Exists(command)) return;
-                Set(true);
-            }
-            catch { }
-        }
-
-        private static bool IsEnabledForCurrentExe(string exePath)
-        {
-            var (exists, command, enabled) = QueryTask();
-            return exists && enabled && string.Equals(command, exePath, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static (bool exists, string? command, bool enabled) QueryTask()
-        {
-            try
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (string arg in arguments) info.ArgumentList.Add(arg);
+            using var process = Process.Start(info) ?? throw new InvalidOperationException("无法打开计划任务。");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var errors = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(8000))
             {
-                var psi = new ProcessStartInfo("schtasks", $"/Query /TN \"{TaskName}\" /XML")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true
-                };
-
-                using var p = Process.Start(psi);
-                if (p == null) return (false, null, false);
-
-                string xml = p.StandardOutput.ReadToEnd();
-                p.WaitForExit();
-                if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(xml)) return (false, null, false);
-
-                var doc = XDocument.Parse(xml);
-                var command = doc.Descendants()
-                    .FirstOrDefault(x => x.Name.LocalName == "Command")
-                    ?.Value?.Trim().Trim('"');
-                var enabled = doc.Descendants()
-                    .FirstOrDefault(x => x.Name.LocalName == "Enabled" &&
-                                         x.Parent?.Name.LocalName == "Settings")
-                    ?.Value;
-
-                bool taskEnabled = !string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase);
-                return (true, command, taskEnabled);
+                process.Kill();
+                throw new TimeoutException("计划任务响应超时。");
             }
-            catch
-            {
-                return (false, null, false);
-            }
+            Task.WaitAll(output, errors);
+            return (process.ExitCode, output.Result);
         }
 
         private static XDocument GetTaskXml(string exePath)
@@ -196,4 +137,3 @@ namespace LiteMonitor.src.SystemServices
         }
     }
 }
-
