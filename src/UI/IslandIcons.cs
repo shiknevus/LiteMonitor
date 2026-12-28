@@ -27,11 +27,6 @@ internal static class IslandIcons
             g.DrawPolygon(p, new[] { P(7.4f, 0.8f), P(2.1f, 6.8f), P(5.7f, 6.8f),
                 P(4.8f, 11.2f), P(10f, 5f), P(6.3f, 5f) });
         }
-        else if (k == "MEM.Percent")
-        {
-            g.DrawEllipse(p, 1.2f, 1.2f, 9.6f, 9.6f);
-            g.DrawLines(p, new[] { P(6f, 1.2f), P(6f, 6f), P(10.5f, 7.7f) });
-        }
         else if (k.StartsWith("DATA.", StringComparison.Ordinal))
         {
             bool down = k.EndsWith("Down", StringComparison.Ordinal);
@@ -111,11 +106,12 @@ internal static class IslandIcons
         }
         else if (k.StartsWith("MEM", StringComparison.Ordinal))
         {
-            g.DrawRectangle(p, 1f, 3f, 10f, 5f);
-            g.FillRectangle(b, 2.8f, 4.6f, 1.6f, 1.8f);
-            g.FillRectangle(b, 5.2f, 4.6f, 1.6f, 1.8f);
-            g.FillRectangle(b, 7.6f, 4.6f, 1.6f, 1.8f);
-            for (float t = 2.5f; t <= 9.6f; t += 2.35f) g.DrawLine(p, t, 8f, t, 9.8f);
+            // Widen the DIMM into the side padding to keep the chips distinct at 12 px.
+            g.DrawRectangle(p, -1f, 2f, 14f, 6f);
+            for (int x = 1; x <= 9; x += 4)
+                g.FillRectangle(b, x, 4, 2, 2);
+            for (int x = 0; x <= 12; x += 2)
+                if (x != 6) g.DrawLine(p, x, 8, x, 10);
         }
         else if (k is "DISK.Read" or "DISK.Write")
         {

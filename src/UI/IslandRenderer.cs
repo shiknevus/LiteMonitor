@@ -209,7 +209,7 @@ internal sealed class IslandRenderer : IDisposable
                     size, size), reading.Accent);
                 var numberBox = Rectangle.FromLTRB(box.Left + inset + size + Px(2), box.Top, box.Right - Px(6), box.Bottom);
                 DrawValue(g, numberBox, reading);
-                g.DrawLine(separator, box.Right, box.Top + Px(9), box.Right, box.Bottom - Px(9));
+                g.DrawLine(separator, box.Right, box.Top + Px(6), box.Right, box.Bottom - Px(6));
                 continue;
             }
 
@@ -292,8 +292,6 @@ internal sealed class IslandRenderer : IDisposable
         using var separator = new Pen(Color.FromArgb(34, Color.White));
         string caption = MetricLabelResolver.GetFriendlyName(key);
         string? reason = _sample?.Problem(key);
-        if (reason == null && key == "SYS.Power" && _sample != null)
-            caption += " · " + _sample.Power.Description;
         if (reason != null || !_history.TryGetValue(key, out var history) || history.Summary() is not { } sum)
         {
             TextAt(g, caption, _caption, White, new Rectangle(area.Left, area.Top + Px(8), area.Width, Px(26)));

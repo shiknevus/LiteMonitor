@@ -51,8 +51,14 @@ internal static partial class Program
             new PowerReading(60.3f, PowerSource.Components));
         var history = new Dictionary<string, MetricHistory>();
         var trace = history["CPU.Load"] = new MetricHistory();
-        for (int i = 0; i <= 600; i++) trace.Push(i * 100, 22 + 6 * MathF.Sin(i * 0.08f) +
-            3 * MathF.Cos(i * 0.27f) + 34 * MathF.Pow(MathF.Abs(MathF.Sin(i * 0.027f)), 20));
+        var power = history["SYS.Power"] = new MetricHistory();
+        for (int i = 0; i <= 600; i++)
+        {
+            float load = 22 + 6 * MathF.Sin(i * 0.08f) + 3 * MathF.Cos(i * 0.27f) +
+                34 * MathF.Pow(MathF.Abs(MathF.Sin(i * 0.027f)), 20);
+            trace.Push(i * 100, load);
+            power.Push(i * 100, 38 + 0.8f * load);
+        }
         foreach (int dpi in new[] { 96, 120, 144, 192 })
         {
             var layout = new IslandLayout(cfg, 2560, dpi);
@@ -121,6 +127,8 @@ internal static partial class Program
             {
                 renderer.Apply(frame, page);
                 Capture($"font-{size}-{(single ? "single" : "double")}-{page}", layout, renderer, 1, 0, page);
+                if (single && size == 12 && layout.Pages[page].Any(cell => cell.Key == "SYS.Power"))
+                    Capture("power-detail", layout, renderer, 1, 1, page, "SYS.Power");
             }
         }
         cfg.FloatBarSingleRow = false;
@@ -144,12 +152,13 @@ internal static partial class Program
         using var line = new IslandRenderer(cfg, floating, history);
         Capture("floating-grip", floating, line, 0, 0);
 
-        void Capture(string name, IslandLayout layout, IslandRenderer renderer, float progress, float detail, int page = 0)
+        void Capture(string name, IslandLayout layout, IslandRenderer renderer, float progress, float detail,
+            int page = 0, string key = "CPU.Load")
         {
             using var bitmap = new Bitmap(layout.Width, layout.Height + (detail > 0 ? layout.DetailHeight : 0),
                 PixelFormat.Format32bppPArgb);
             using (var graphics = Graphics.FromImage(bitmap))
-                renderer.Draw(graphics, progress, detail, page, default, detail > 0 ? "CPU.Load" : null);
+                renderer.Draw(graphics, progress, detail, page, default, detail > 0 ? key : null);
             Check(bitmap.GetPixel(0, 0).A == 0, "Window corner passes through");
             var box = renderer.Bounds(progress, detail);
             Check(bitmap.GetPixel(box.Width / 2 + box.Left, box.Height / 2 + box.Top).A >= (progress > 0 ? 230 : 190), "Visible surface");

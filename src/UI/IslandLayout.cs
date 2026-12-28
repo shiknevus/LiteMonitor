@@ -31,7 +31,7 @@ internal sealed class IslandLayout
     public int TextPx(float logical) => Px(logical * TextScale);
 
     private static float BarSize(bool single, float text) =>
-        (single ? 44 : 56) + Math.Max(0, text - 1) * (single ? 22 : 42);
+        (single ? 34 : 56) + Math.Max(0, text - 1) * (single ? 22 : 42);
 
     public IslandLayout(Settings cfg, int workWidth, int dpi, int previewHeight = 0)
     {
@@ -74,6 +74,7 @@ internal sealed class IslandLayout
             gripWidth, Math.Max(2, Px(cfg.HideAtEdge ? 3 : 6)));
 
         var pages = new List<MetricCell[]>();
+        int verticalInset = Px(SingleRow ? 3 : 5);
         for (int first = 0; first < items.Length;)
         {
             int end = first, used = 0;
@@ -88,7 +89,8 @@ internal sealed class IslandLayout
                     ? MetricLabelResolver.ShortName(item.Key) : item.UserLabel;
                 int width = widths[i] + extra / (end - i);
                 extra -= width - widths[i];
-                cells[i - first] = new MetricCell(item.Key, name, new Rectangle(x, BarTop + Px(5), width, BarHeight - 2 * Px(5)));
+                cells[i - first] = new MetricCell(item.Key, name,
+                    new Rectangle(x, BarTop + verticalInset, width, BarHeight - 2 * verticalInset));
                 x += width;
             }
             pages.Add(cells);

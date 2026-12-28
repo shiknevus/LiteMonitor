@@ -17,7 +17,7 @@ Exit older copies from the tray. Install the self-contained MSI and open LiteMon
 - Pin the expanded view, drag across displays, and use the page indicator or mouse wheel when metrics exceed the available width.
 - Select from 27 metrics. Use Ctrl + Up / Down to reorder them. Missing values display as `—` with a reason.
 - RAM used and RAM percentage share one Windows sample and can be displayed together. VRAM format has a separate control.
-- The power reading uses a Windows power meter, battery discharge, or a platform sensor when available. A leading ≈ marks the estimated CPU package plus discrete GPU draw. It excludes other components such as the screen and fans. The detail view identifies the source.
+- The power reading uses a Windows power meter, battery discharge, or a platform sensor when available. A leading ≈ marks the estimated CPU package plus discrete GPU draw. It excludes other components such as the screen and fans. Hover over the reading to see the source.
 - The 100 ms default is the refresh target. Windows counters and supported NVIDIA readings run separately from slower CPU, battery, fan, board and storage sensors. Readings depend on hardware and driver support.
 - Some CPU sensors require [PawnIO](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0). The app does not install drivers.
 
