@@ -1,10 +1,10 @@
 # LiteMonitor 胶囊灵动岛
 
-[English](README.en.md) · Windows x64 · .NET 8 · [下载 1.5.0-island](https://github.com/shiknevus/LiteMonitor/releases/tag/v1.5.0-island)
+[English](README.en.md) · Windows x64 · .NET 8 · [下载 1.5.1-island](https://github.com/shiknevus/LiteMonitor/releases/tag/v1.5.1-island)
 
-闲置时，胶囊自动收进屏幕上沿。鼠标指向细线查看下载和上传速率，移入胶囊展开 12 个常用指标。单击指标查看最近 60 秒的趋势、平均值和峰值。
+闲置时屏幕上沿只留一条细线。悬停或单击细线，直接展开选中的监控项。移开鼠标后自动收回。单击指标查看最近 60 秒的趋势、平均值和峰值。
 
-![贴边、收起、单行展开、双行展开与趋势图，使用示例读数](resources/screenshots/island.png)
+![贴边细线、单行展开、双行展开与趋势图，使用示例读数](resources/screenshots/island.png)
 
 ## 开始使用
 
@@ -12,16 +12,16 @@
 
 | 文件 | 适用场景 | 操作 |
 | --- | --- | --- |
-| [Windows 安装包 MSI](https://github.com/shiknevus/LiteMonitor/releases/download/v1.5.0-island/LiteMonitor_v1.5.0-island-win-x64.msi) | 自带 .NET 8 运行时 | 双击安装，在「开始」中搜索 LiteMonitor |
-| [便携版 ZIP](https://github.com/shiknevus/LiteMonitor/releases/download/v1.5.0-island/LiteMonitor_v1.5.0-island-win-x64.zip) | 已装 .NET Desktop Runtime 8 x64 | 解压到本地可写目录，运行 LiteMonitor.exe |
+| [Windows 安装包 MSI](https://github.com/shiknevus/LiteMonitor/releases/download/v1.5.1-island/LiteMonitor_v1.5.1-island-win-x64.msi) | 自带 .NET 8 运行时 | 双击安装，在「开始」中搜索 LiteMonitor |
+| [便携版 ZIP](https://github.com/shiknevus/LiteMonitor/releases/download/v1.5.1-island/LiteMonitor_v1.5.1-island-win-x64.zip) | 已装 .NET Desktop Runtime 8 x64 | 解压到本地可写目录，运行 LiteMonitor.exe |
 
 右键胶囊或托盘图标打开「灵动岛设置」。默认 100 ms、顶部居中、单行、悬停 60 ms 唤出、离开 320 ms 后收回。
 
 | 要做的事 | 操作 |
 | --- | --- |
 | 调整展开内容 | 在「监控项」中勾选或点击「只选可用」，选中一行后按 Ctrl + ↑ / ↓ 调序 |
-| 调整展开字号 | 在「灵动岛」中设置 12–32 px，默认 16。也可以在展开后按住 Ctrl 滚动滚轮。收起时的字号保持不变 |
-| 控制贴边隐藏 | 指向顶边细线唤出小胶囊，向下移入可展开，单击细线直接展开。取消勾选「贴边自动隐藏」可常驻小胶囊 |
+| 调整展开字号 | 在「灵动岛」中设置 12–32 px，默认 16。也可以在展开后按住 Ctrl 滚动滚轮 |
+| 控制贴边隐藏 | 顶边细线悬停即展开。取消勾选「贴边自动隐藏」后，细线加粗并与顶边留出间距 |
 | 查看趋势 | 单击指标，再点一次或点趋势图关闭。无读数时这里显示原因 |
 | 保持展开 | 点击图钉。右侧向上箭头可取消固定并收起 |
 | 切换页面 | 超出屏宽时点击页码或滚动鼠标滚轮 |
@@ -30,7 +30,7 @@
 | 更换数据源 | 在「硬件来源」手动选择显卡、网卡或磁盘，重连后可点「重新检测硬件」 |
 | 调整清晰度 | 设置界面缩放 80% 至 180%，也可改用带名称的双行胶囊 |
 
-设置页顶部的预览使用实测数据。调节展开字号时自动预览，也可悬停查看效果、单击翻页。字号按系统 DPI 和整体缩放换算，窄屏优先分页，空间不足以容纳单个读数时会自动适配。「应用」保存并立即生效，「取消」舍弃尚未应用的改动。
+设置页顶部直接预览展开效果，显示实测数据。单击预览可翻页。字号按系统 DPI 和整体缩放换算，窄屏优先分页，空间不足以容纳单个读数时会自动适配。「应用」保存并立即生效，「取消」舍弃尚未应用的改动。
 
 ## 读数与刷新
 

@@ -1,8 +1,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="LiteMonitor 胶囊灵动岛" Manufacturer="LiteMonitor" Version="1.5.0"
+  <Package Name="LiteMonitor 胶囊灵动岛" Manufacturer="LiteMonitor" Version="1.5.1"
            Language="2052" Codepage="936" Scope="perMachine"
            UpgradeCode="E7D9111A-758B-4EB5-90D6-E035B5E03E08">
-    <SummaryInformation Description="LiteMonitor 1.5.0-island · Windows x64" Codepage="936" />
+    <SummaryInformation Description="LiteMonitor 1.5.1-island · Windows x64" Codepage="936" />
     <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 LiteMonitor。" />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="LiteMonitor.ico" SourceFile="..\resources\assets\app.ico" />

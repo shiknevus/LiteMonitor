@@ -12,16 +12,13 @@ public sealed class Settings
     public bool? FloatBarAutoHide { get; set; }
     public string FloatBarPosition { get; set; } = "top_center";
     public int FloatBarCustomX { get; set; } = -1;
-    // Keep the compact pill under the same screen point when metric widths change.
+    // Keep the grip under the same screen point when metric widths change.
     public int? FloatBarAnchorX { get; set; }
     public string FloatBarScreen { get; set; } = "";
     public int FloatBarScale { get; set; } = 100;
     public const int MinExpandedFont = 12, DefaultExpandedFont = 16, MaxExpandedFont = 32;
     public int ExpandedFontSize { get; set; } = DefaultExpandedFont;
-    public bool FloatBarMinimal { get; set; }
     public bool FloatBarSingleRow { get; set; } = true;
-    public string CompactLeft { get; set; } = "NET.Down";
-    public string CompactRight { get; set; } = "NET.Up";
     public bool FloatBarAnimations { get; set; } = true;
     public bool HideAtEdge { get; set; } = true;
     public bool HideInFullscreen { get; set; }

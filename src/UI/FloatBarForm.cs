@@ -19,7 +19,7 @@ public sealed class FloatBarForm : Form
     private readonly Timer _expandDelay = new(), _collapseDelay = new(), _fullscreen = new() { Interval = 750 };
     private readonly Timer _fontSave = new() { Interval = 400 };
     private readonly CompositionClock _clock;
-    private readonly IslandMotion _opening = new(), _details = new(), _dock = new();
+    private readonly IslandMotion _opening = new(), _details = new();
     private readonly Dictionary<string, MetricHistory> _history = new();
     private readonly bool _useShell;
     private readonly Func<Point> _pointer;
@@ -33,17 +33,16 @@ public sealed class FloatBarForm : Form
     private string? _networkSource;
     private PowerSource _powerSource;
     private int _posted;
-    private bool _started, _disposed, _inLayout, _suppressOpen, _hiddenByFullscreen;
+    private bool _started, _disposed, _inLayout, _suppressOpen, _hiddenByFullscreen, _watchingGap;
     private long _keepOpenUntil;
     private int _page;
     private IslandHit _hover, _pressed;
     private string? _detailKey;
     private Point _downPoint;
     private double _grabRatio;
-    private bool _dragging, _mouseDown, _grabbedCompact;
+    private bool _dragging, _mouseDown, _grabbedGrip;
     private bool Expanded => _opening.Target == 1;
-    private bool Docked => _dock.Target == 1;
-    private bool Moving => _opening.Moving || _details.Moving || _dock.Moving;
+    private bool Moving => _opening.Moving || _details.Moving;
     private bool Pinned => _cfg.FloatBarPinned;
     private bool Animate => _cfg.FloatBarAnimations && SystemInformation.IsMenuAnimationEnabled;
     private static double Now => Stopwatch.GetTimestamp() * 1000d / Stopwatch.Frequency;
@@ -75,7 +74,7 @@ public sealed class FloatBarForm : Form
         _expandDelay.Tick += (_, _) =>
         {
             _expandDelay.Stop();
-            if (!Expanded && !_suppressOpen && !_mouseDown && !_menu.Visible && Inside()) RevealAtPointer();
+            if (!Expanded && !_suppressOpen && !_mouseDown && !_menu.Visible && Inside()) Expand();
         };
         _collapseDelay.Tick += (_, _) =>
         {
@@ -89,9 +88,14 @@ public sealed class FloatBarForm : Form
             }
             if (Inside() && !_suppressOpen)
             {
-                // Transparent pixels above the pill never send WM_MOUSELEAVE.
-                if (!Expanded || _hover.Action == IslandAction.None)
-                    ArmCollapse(120);
+                if (_hover.Action == IslandAction.None) ArmCollapse();
+                return;
+            }
+            if (_watchingGap && _cfg.CollapseDelayMs > 0)
+            {
+                // The gap is transparent, so the OS cannot notify us when the
+                // pointer leaves it. Start the normal delay upon detecting exit.
+                ArmCollapse();
                 return;
             }
             Collapse();
@@ -112,12 +116,7 @@ public sealed class FloatBarForm : Form
     }
 
     protected override bool ShowWithoutActivation => true;
-    protected override void OnShown(EventArgs e)
-    {
-        base.OnShown(e);
-        // Briefly show the compact readings to make the wake position discoverable.
-        if (_cfg.HideAtEdge && !Pinned) ArmCollapse(1100);
-    }
+
     protected override CreateParams CreateParams
     {
         get
@@ -129,9 +128,11 @@ public sealed class FloatBarForm : Form
         }
     }
 
-    protected override void OnHandleCreated(EventArgs e)
+    protected override void CreateHandle()
     {
-        base.OnHandleCreated(e);
+        // WinForms can restore its minimum creation height after OnHandleCreated.
+        // Present the actual grip size once the native window has been created.
+        base.CreateHandle();
         if (_disposed || _renderer == null) return;
         Reflow();
         if (_started) return;
@@ -192,7 +193,7 @@ public sealed class FloatBarForm : Form
                 if (page >= 0) _page = page;
             }
             if (!_layout.Pages[_page].Any(c => c.Key == _detailKey)) ResetDetail();
-            _renderer.Apply(_sample, _page, true);
+            if (_opening.Value > 0 || Expanded) _renderer.Apply(_sample, _page);
             var position = _layout.Arrange(_cfg, _screen.WorkingArea);
             Bounds = new Rectangle(position, BufferSize());
             Redraw();
@@ -200,7 +201,7 @@ public sealed class FloatBarForm : Form
         finally { _inLayout = false; }
     }
 
-    private Size BufferSize() => new(_layout.Width, _dock.Value == 1 ? _layout.EdgeGrip.Height
+    private Size BufferSize() => new(_layout.Width, _opening.Value == 0 ? _layout.Grip.Bottom
         : _layout.Height + (_detailKey == null ? 0 : _layout.DetailHeight));
 
     public void ApplySettingsChange()
@@ -213,7 +214,6 @@ public sealed class FloatBarForm : Form
         _collapseDelay.Stop();
         _page = 0;
         ResetDetail();
-        if (!_cfg.HideAtEdge || Pinned) _dock.Set(false, Now, false, 0);
         _fullscreen.Enabled = _useShell && _cfg.HideInFullscreen;
         if (!_cfg.HideInFullscreen && _hiddenByFullscreen) Reveal();
         ClearHover();
@@ -250,11 +250,10 @@ public sealed class FloatBarForm : Form
         _settings?.UpdateReadings(sample);
         if (_hiddenByFullscreen) return;
         if (_suppressOpen && !Inside()) _suppressOpen = false;
-        if (!Expanded && !_suppressOpen && !_mouseDown && !_expandDelay.Enabled && !_menu.Visible && Inside())
-            ArmExpand();
+        if (!Expanded) ArmExpand();
         // Keep history and traffic up to date without repainting a stationary edge grip.
-        if (Moving || Docked) return;
-        bool changed = _renderer.Apply(sample, _page, Expanded);
+        if (Moving || !Expanded) return;
+        bool changed = _renderer.Apply(sample, _page);
         if (changed || _detailKey != null) Redraw();
     }
 
@@ -298,7 +297,7 @@ public sealed class FloatBarForm : Form
     }
 
     private void Draw(Graphics g) =>
-        _renderer.Draw(g, _opening.Value, _details.Value, _page, _hover, _detailKey, _dock.Value);
+        _renderer.Draw(g, _opening.Value, _details.Value, _page, _hover, _detailKey);
 
     private void Redraw()
     {
@@ -310,39 +309,20 @@ public sealed class FloatBarForm : Form
     private void ArmExpand()
     {
         if (_suppressOpen || _expandDelay.Enabled || _menu.Visible || Expanded || _mouseDown || _hiddenByFullscreen) return;
-        if (Docked && !Inside()) return;
-        if (_cfg.HideAtEdge && !Docked && PointToClient(_pointer()).Y < _layout.BarTop) return;
-        if (_cfg.ExpandDelayMs == 0) { RevealAtPointer(); return; }
+        if (!Inside()) return;
+        if (_cfg.ExpandDelayMs == 0) { Expand(); return; }
         _expandDelay.Interval = _cfg.ExpandDelayMs;
         _expandDelay.Start();
     }
 
-    private void RevealAtPointer()
-    {
-        if (_cfg.HideAtEdge && PointToClient(_pointer()).Y < _layout.BarTop)
-        {
-            if (Docked) Peek();
-            return;
-        }
-        Expand();
-    }
-
-    private void Peek()
-    {
-        _renderer.Apply(_sample, _page, false);
-        _dock.Set(false, Now, Animate, 155);
-        RunMotion();
-        ArmCollapse();
-    }
-
-    private bool CanCollapse => !Pinned && !_mouseDown && !_menu.Visible && !_hiddenByFullscreen &&
-        (Expanded || (_cfg.HideAtEdge && !Docked));
+    private bool CanCollapse => Expanded && !Pinned && !_mouseDown && !_menu.Visible && !_hiddenByFullscreen;
 
     private void ArmCollapse(int? overrideMs = null)
     {
         if (!CanCollapse) return;
         _collapseDelay.Stop();
-        _collapseDelay.Interval = Math.Max(1, overrideMs ?? _cfg.CollapseDelayMs);
+        _watchingGap = !overrideMs.HasValue && !_suppressOpen && _hover.Action == IslandAction.None && Inside();
+        _collapseDelay.Interval = _watchingGap ? 60 : Math.Max(1, overrideMs ?? _cfg.CollapseDelayMs);
         _collapseDelay.Start();
     }
 
@@ -352,8 +332,7 @@ public sealed class FloatBarForm : Form
         _expandDelay.Stop();
         _collapseDelay.Stop();
         _suppressOpen = false;
-        _renderer.Apply(_sample, _page, true);
-        _dock.Set(false, Now, Animate, 155);
+        _renderer.Apply(_sample, _page);
         _opening.Set(true, Now, Animate, 220);
         RunMotion();
         ArmCollapse();
@@ -366,9 +345,7 @@ public sealed class FloatBarForm : Form
         _collapseDelay.Stop();
         ClearHover();
         ResetDetail();
-        _renderer.Apply(_sample, _page, false);
         _opening.Set(false, Now, Animate, 175);
-        _dock.Set(_cfg.HideAtEdge, Now, Animate, 215);
         RunMotion();
     }
 
@@ -383,12 +360,11 @@ public sealed class FloatBarForm : Form
         double now = Now;
         _opening.Advance(now);
         _details.Advance(now);
-        _dock.Advance(now);
         if (!Moving)
         {
             _clock.Stop();
             if (_details.Value == 0) _detailKey = null;
-            _renderer.Apply(_sample, _page, Expanded);
+            if (Expanded) _renderer.Apply(_sample, _page);
             if (Expanded && !_mouseDown && Visible) HoverAt(PointToClient(_pointer()), redraw: false);
         }
         Redraw();
@@ -415,7 +391,7 @@ public sealed class FloatBarForm : Form
         _page = (_page + direction + _layout.Pages.Length) % _layout.Pages.Length;
         ResetDetail();
         ClearHover();
-        _renderer.Apply(_sample, _page, true);
+        _renderer.Apply(_sample, _page);
         Redraw();
     }
 
@@ -423,9 +399,13 @@ public sealed class FloatBarForm : Form
     {
         if (!IsHandleCreated) return false;
         var p = PointToClient(_pointer());
-        if (Docked) return _layout.EdgeZone.Contains(p);
-        var rect = Expanded ? _renderer.Bounds(1, _details.Value) : _layout.Compact;
-        return p.X >= rect.Left && p.X < rect.Right && p.Y >= 0 && p.Y < rect.Bottom + _layout.Px(3);
+        var grip = _layout.Grip;
+        if (!Expanded) return grip.Contains(p);
+        var rect = _renderer.Bounds(1, _details.Value);
+        // Bridge the gap to the bar only above the grip. Moving sideways along
+        // the screen edge should let the user reach the title bar underneath.
+        if (p.Y < rect.Top) return p.Y >= grip.Top && p.X >= grip.Left && p.X < grip.Right;
+        return p.X >= rect.Left && p.X < rect.Right && p.Y < rect.Bottom + _layout.Px(3);
     }
 
     protected override void WndProc(ref Message m)
@@ -440,13 +420,7 @@ public sealed class FloatBarForm : Form
         base.WndProc(ref m);
     }
 
-    private bool HitSurface(Point p)
-    {
-        if (_dock.Value >= 0.8f && _layout.EdgeGrip.Contains(p)) return true;
-        if (_dock.Value == 1) return false;
-        p.Y += _layout.SlideOffset(_dock.Value);
-        return _renderer.Bounds(_opening.Value, _details.Value).Contains(p);
-    }
+    private bool HitSurface(Point p) => _renderer.Bounds(_opening.Value, _details.Value).Contains(p);
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -476,14 +450,14 @@ public sealed class FloatBarForm : Form
             Reflow();
         }
         var area = _screen.WorkingArea;
-        int center = cursor.X - (int)Math.Round((_grabRatio - 0.5) * _layout.Compact.Width);
-        int left = _grabbedCompact ? center - Width / 2 : (int)Math.Round(cursor.X - _grabRatio * Width);
+        int center = cursor.X - (int)Math.Round((_grabRatio - 0.5) * _layout.Grip.Width);
+        int left = _grabbedGrip ? center - Width / 2 : (int)Math.Round(cursor.X - _grabRatio * Width);
         Location = new Point(Math.Clamp(left, area.Left, Math.Max(area.Left, area.Right - Width)), area.Top);
-        if (_grabbedCompact)
+        if (_grabbedGrip)
         {
-            int before = _layout.Compact.Left;
-            _layout.AlignCompact(center - Left);
-            if (before != _layout.Compact.Left) Redraw();
+            int before = _layout.Grip.Left;
+            _layout.AlignGrip(center - Left);
+            if (before != _layout.Grip.Left) Redraw();
         }
     }
 
@@ -541,11 +515,10 @@ public sealed class FloatBarForm : Form
         _expandDelay.Stop();
         _mouseDown = true;
         _dragging = false;
-        if (Docked) Peek();
         _downPoint = _pointer();
-        _grabbedCompact = !Expanded;
-        _grabRatio = _grabbedCompact
-            ? (e.X - _layout.Compact.Left) / (double)Math.Max(1, _layout.Compact.Width)
+        _grabbedGrip = !Expanded;
+        _grabRatio = _grabbedGrip
+            ? (e.X - _layout.Grip.Left) / (double)Math.Max(1, _layout.Grip.Width)
             : e.X / (double)Math.Max(1, Width);
         _pressed = !Expanded ? new(IslandAction.Body) :
             _layout.Hit(e.Location, _page, !Moving, _detailKey != null);
@@ -561,6 +534,7 @@ public sealed class FloatBarForm : Form
         if (_dragging)
         {
             _dragging = false;
+            _suppressOpen = _grabbedGrip;
             SavePosition();
         }
         else if (!Expanded) Expand();
@@ -577,7 +551,7 @@ public sealed class FloatBarForm : Form
                 case IslandAction.Detail: ToggleDetail(null); break;
             }
         }
-        if (!Expanded || !Inside()) ArmCollapse();
+        if (!Inside()) ArmCollapse();
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e)
@@ -617,7 +591,7 @@ public sealed class FloatBarForm : Form
     {
         var area = _screen.WorkingArea;
         _cfg.FloatBarScreen = _screen.DeviceName;
-        var shape = _grabbedCompact ? _layout.Compact : _layout.Bar;
+        var shape = _grabbedGrip ? _layout.Grip : _layout.Bar;
         int center = Left + shape.Left + shape.Width / 2;
         _cfg.FloatBarPosition = Math.Abs(center - area.Left - area.Width / 2) <= _layout.Px(24) ? "top_center"
             : Left + shape.Left - area.Left <= _layout.Px(24) ? "top_left"
@@ -673,8 +647,7 @@ public sealed class FloatBarForm : Form
         _hiddenByFullscreen = false;
         ResetDetail();
         _opening.Set(Pinned, Now, false, 0);
-        _dock.Set(_cfg.HideAtEdge && !Pinned, Now, false, 0);
-        _renderer.Apply(_sample, _page, true);
+        if (Pinned) _renderer.Apply(_sample, _page);
         Show();
         Redraw();
     }

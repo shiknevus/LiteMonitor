@@ -17,7 +17,7 @@ internal static partial class Program
         LayoutTests();
         var cfg = new Settings();
         cfg.Normalize();
-        Check(cfg.RefreshMs == 100 && cfg.FloatBarSingleRow && !cfg.FloatBarMinimal && !cfg.FloatBarPinned, "Default capsule");
+        Check(cfg.RefreshMs == 100 && cfg.FloatBarSingleRow && !cfg.FloatBarPinned, "Default capsule");
         Check(cfg.HideAtEdge, "An unpinned capsule hides at the edge by default");
         Check(cfg.ExpandedFontSize == 16, "Default expanded text size");
         var invalidSize = new Settings { ExpandedFontSize = -1 };
@@ -50,27 +50,29 @@ internal static partial class Program
         Check(MetricUtils.FormatReading("MEM.Load", 50, cfg).Unit == "GB" &&
             MetricUtils.FormatReading("MEM.Percent", 50, cfg) == (50f.ToString("0.0"), "%"), "Independent RAM capacity and percent");
         Check(MetricUtils.GetState("MEM.Percent", 91, cfg) == MetricUtils.STATE_CRIT, "RAM percent threshold");
-        var legacyRam = new Settings { MemoryDisplayMode = 0, CompactLeft = "MEM.Load",
+        var legacyRam = new Settings { MemoryDisplayMode = 0,
             MonitorItems = [new() { Key = "MEM.Load", UserLabel = "RAM" }] };
         legacyRam.Normalize();
         legacyRam.Normalize();
         Check(legacyRam.MonitorItems.First() is { Key: "MEM.Percent", UserLabel: "RAM", VisibleInPanel: true } &&
-            legacyRam.CompactLeft == "MEM.Percent" && !legacyRam.MonitorItems.Single(i => i.Key == "MEM.Load").VisibleInPanel,
+            !legacyRam.MonitorItems.Single(i => i.Key == "MEM.Load").VisibleInPanel,
             "Legacy RAM percentage choice survives migration and normalization");
-        var ramOnly = new SamplingPlan(new Settings { FloatBarMinimal = true,
+        var ramOnly = new SamplingPlan(new Settings {
             MonitorItems = [new() { Key = "MEM.Percent" }] }, false);
         Check(!ramOnly.Sensors && ramOnly.Keys is ["MEM.Percent"], "RAM percentage needs no hardware sweep");
 
-        var minimal = new Settings { FloatBarMinimal = true, MonitorItems = [new() { Key = "DATA.DayDown" }] };
-        var netPlan = new SamplingPlan(minimal, false);
-        Check(netPlan.Network && !netPlan.Sensors && netPlan.Keys.Length == 1, "Traffic-only plan");
-        minimal.FloatBarMinimal = false;
-        var withCompact = new SamplingPlan(minimal, false);
-        Check(withCompact.Has("NET.Down") && withCompact.Has("NET.Up") && !netPlan.EquivalentTo(withCompact), "Compact enables network");
-        minimal.FloatBarScale = 120;
-        Check(withCompact.EquivalentTo(new SamplingPlan(minimal, false)), "Visual change keeps samplers");
-        minimal.PreferredNetwork = "Test";
-        Check(!withCompact.EquivalentTo(new SamplingPlan(minimal, false)), "Device change rebinds");
+        var cpu = new SamplingPlan(new Settings { MonitorItems = [new() { Key = "CPU.Load" }] }, false);
+        Check(!cpu.Network && cpu.Keys is ["CPU.Load"], "No hidden network readings when only CPU is selected");
+        var traffic = new Settings { MonitorItems = [new() { Key = "DATA.DayDown" }] };
+        var netPlan = new SamplingPlan(traffic, false);
+        Check(netPlan.Network && !netPlan.Sensors && netPlan.Keys is ["DATA.DayDown"], "Traffic-only plan");
+        traffic.MonitorItems.Add(new() { Key = "NET.Up" });
+        var withSpeed = new SamplingPlan(traffic, false);
+        Check(!withSpeed.Has("NET.Down") && withSpeed.Has("NET.Up") && !netPlan.EquivalentTo(withSpeed), "Explicit network items only");
+        traffic.FloatBarScale = 120;
+        Check(withSpeed.EquivalentTo(new SamplingPlan(traffic, false)), "Visual change keeps samplers");
+        traffic.PreferredNetwork = "Test";
+        Check(!withSpeed.EquivalentTo(new SamplingPlan(traffic, false)), "Device change rebinds");
         var motion = new IslandMotion();
         motion.Set(true, 0, true, 220);
         motion.Advance(70);
@@ -111,7 +113,7 @@ internal static partial class Program
             !HardwareRules.IsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuAmd, "AMD Radeon 780M Graphics") &&
             HardwareRules.IsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuNvidia, "NVIDIA GeForce RTX"),
             "Do not add integrated graphics power to CPU package");
-        var total = new SamplingPlan(new Settings { FloatBarMinimal = true,
+        var total = new SamplingPlan(new Settings {
             MonitorItems = [new() { Key = "SYS.Power" }] }, false);
         Check(total.Keys is ["SYS.Power"] && total.Gpu && total.Sensors &&
             new[] { "CPU.Power", "GPU.Power", "BAT.Power", "CPU.Platform" }.All(total.SensorKeys.Contains),
@@ -135,10 +137,12 @@ internal static partial class Program
             var layout = new IslandLayout(cfg, width, dpi);
             Check(layout.TextScale is >= 0.75f and <= 2f &&
                 layout.TextPx(16) <= layout.BarHeight - layout.Px(10), "Expanded type fits the bar");
-            Check(layout.Width <= width && layout.Bar.Contains(layout.Compact), $"Bounds {width} at {dpi}/{scale}");
-            Check(layout.EdgeGrip.Top == 0 && layout.EdgeZone.Contains(layout.EdgeGrip) &&
-                layout.EdgeZone.Bottom <= layout.BarTop && layout.SlideOffset(1) > layout.Compact.Bottom &&
-                layout.EdgeGrip.Contains(new Point(layout.Width / 2, 0)), $"Edge geometry {width} at {dpi}/{scale}");
+            Check(layout.Width <= width && layout.Grip.Left >= layout.Bar.Left &&
+                layout.Grip.Right <= layout.Bar.Right, $"Bounds {width} at {dpi}/{scale}");
+            Check(layout.Grip.Top == 0 && layout.Grip.Bottom <= layout.BarTop &&
+                layout.Grip.Contains(new Point(layout.Width / 2, 0)), $"Edge geometry {width} at {dpi}/{scale}");
+            Check(layout.Hit(Center(layout.Grip), 0, false, false).Action == IslandAction.Body &&
+                layout.Hit(Center(layout.Bar), 0, false, false) == default, "Only the visible grip responds while hidden");
             Check(layout.Pages.SelectMany(p => p).Select(c => c.Key).SequenceEqual(cfg.MonitorItems.Select(i => i.Key)),
                 "All metrics paginated exactly once");
             int startTools = layout.Tools.Values.Min(t => t.Left);
@@ -157,9 +161,9 @@ internal static partial class Program
         {
             fonts.ExpandedFontSize = size;
             var layout = new IslandLayout(fonts, 2560, 96);
-            Check(layout.TextPx(16) == size && layout.Compact.Size == basic.Compact.Size &&
-                layout.EdgeGrip.Size == basic.EdgeGrip.Size && layout.Tools[IslandAction.Pin].Size == basic.Tools[IslandAction.Pin].Size,
-                "Independent expanded text, grip, compact readings and toolbar");
+            Check(layout.TextPx(16) == size && layout.Grip.Size == basic.Grip.Size &&
+                layout.Tools[IslandAction.Pin].Size == basic.Tools[IslandAction.Pin].Size,
+                "Independent expanded text, grip and toolbar");
         }
         var negative = new Rectangle(-1920, -360, 1920, 1080);
         cfg.FloatBarPosition = "custom";
@@ -171,10 +175,10 @@ internal static partial class Program
         Check(IslandLayout.Position(cfg, negative, 1000, 10).X == -1010, "Right docking");
         var aligned = new IslandLayout(cfg, negative.Width, 96);
         var atRight = aligned.Arrange(cfg, negative);
-        Check(aligned.Compact.Right == aligned.Bar.Right && atRight.Y == negative.Top, "Compact aligns with right edge");
+        Check(aligned.Grip.Right == aligned.Bar.Right && atRight.Y == negative.Top, "Grip aligns with right edge");
         cfg.FloatBarPosition = "top_left";
         aligned.Arrange(cfg, negative);
-        Check(aligned.Compact.Left == aligned.Bar.Left, "Compact aligns with left edge");
+        Check(aligned.Grip.Left == aligned.Bar.Left, "Grip aligns with left edge");
         cfg.FloatBarPosition = "custom";
         cfg.FloatBarAnchorX = -340;
         foreach (int scale in new[] { 80, 100, 125, 180 })
@@ -182,7 +186,8 @@ internal static partial class Program
             cfg.FloatBarScale = scale;
             var custom = new IslandLayout(cfg, negative.Width, 96);
             var origin = custom.Arrange(cfg, negative);
-            Check(Math.Abs(origin.X + Center(custom.EdgeGrip).X + 340) <= 1 && custom.Bar.Contains(custom.Compact),
+            Check(Math.Abs(origin.X + Center(custom.Grip).X + 340) <= 1 &&
+                custom.Grip.Left >= custom.Bar.Left && custom.Grip.Right <= custom.Bar.Right,
                 "Fixed wake point when expanded bar is clamped");
         }
         static Point Center(Rectangle rect) => new(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2);
@@ -207,7 +212,7 @@ internal static partial class Program
                 "FloatBarAutoHide": false, "FloatBarPosition":"TOP_LEFT", "RefreshMs": 99,
                 "MonitorItems":[null, {"Key":"gpu.load", "SortIndex":7}, {"Key":"GPU.Load", "SortIndex":8},
                                 {"Key":" CPU.Temp ", "UserLabel":"核心温度","SortIndex":2}, {"Key":"legacy.invalid"}],
-                "CompactLeft": "NET.Up", "CompactRight":"NET.Up", "Thresholds":{"Load":null},
+                "FloatBarMinimal":false, "CompactLeft": "NET.Down", "CompactRight":"NET.Up", "Thresholds":{"Load":null},
                 "PreferredGpu":null, "ColorSafe":"invalid", "UnrecognizedLegacyOption":true
             }
             """);
@@ -217,10 +222,13 @@ internal static partial class Program
             Check(cfg.MonitorItems.Count == MetricLabelResolver.Items.Length && cfg.MonitorItems[0].Key == "CPU.Temp" &&
                 cfg.MonitorItems[0].UserLabel == "核心温度" && cfg.MonitorItems[1].Key == "GPU.Load" &&
                 cfg.MonitorItems.Count(x => x.VisibleInPanel) == 2, "Preserve valid selections, labels and order");
-            Check(cfg.PreferredGpu == "" && cfg.CompactLeft != cfg.CompactRight && cfg.Thresholds.Load.Crit == 85, "Malformed settings");
+            Check(cfg.PreferredGpu == "" && cfg.Thresholds.Load.Crit == 85, "Malformed settings");
             Check(Settings.ToHex(Settings.ParseColor(cfg.ColorSafe, Settings.DefaultColorSafe)) == Settings.DefaultColorSafe, "Invalid color");
-            Check(storage.Save(cfg) && !File.ReadAllText(path).Contains("FloatBarAutoHide") &&
-                !File.ReadAllText(path).Contains("UnrecognizedLegacyOption"), "Remove obsolete settings");
+            Check(!new SamplingPlan(cfg, false).Network, "Legacy dual readings cannot reactivate network sampling");
+            Check(storage.Save(cfg), "Save normalized settings");
+            var saved = File.ReadAllText(path);
+            Check(new[] { "FloatBarAutoHide", "FloatBarMinimal", "CompactLeft", "CompactRight", "UnrecognizedLegacyOption" }
+                .All(name => !saved.Contains(name)), "Remove obsolete settings");
             cfg.RefreshMs = 500;
             Check(storage.Save(cfg) && storage.Load()!.RefreshMs == 500, "Config round trip");
             File.WriteAllText(path, "{");

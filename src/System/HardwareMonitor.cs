@@ -32,9 +32,7 @@ internal sealed class SamplingPlan
         Config = settings.DeepClone();
         Config.Normalize();
         InspectAll = inspectAll;
-        var keys = Config.MonitorItems.Where(x => inspectAll || x.VisibleInPanel).Select(x => x.Key);
-        if (!Config.FloatBarMinimal) keys = keys.Append(Config.CompactLeft).Append(Config.CompactRight);
-        Keys = keys.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        Keys = Config.MonitorItems.Where(x => inspectAll || x.VisibleInPanel).Select(x => x.Key).ToArray();
         TotalPower = Has("SYS.Power");
         // Dependencies must be sampled even when the user only displays the total.
         // Only Keys is published to the UI and history.

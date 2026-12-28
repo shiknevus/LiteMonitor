@@ -26,7 +26,7 @@ public sealed partial class SettingsForm : Form
     private readonly CheckBox _hide = Check("全屏时隐藏");
     private readonly CheckBox _boot = Check("开机启动此版本");
     private readonly CheckBox _smb = Check("今日流量中扣除估算的 SMB 局域网流量");
-    private readonly ComboBox _style = Combo(), _compact = Combo(), _left = Combo(), _right = Combo();
+    private readonly ComboBox _style = Combo();
     private readonly ComboBox _position = Combo(), _display = Combo(), _memory = Combo(), _interval = Combo();
     private readonly ComboBox _gpu = Combo(), _disk = Combo(), _network = Combo();
     private readonly NumericUpDown _scale = Number(80, 180, 5);
@@ -41,7 +41,6 @@ public sealed partial class SettingsForm : Form
     private string? _selectedNetwork;
     private bool _bootInitial, _saving, _loading;
     private int _activePage, _previewPage;
-    private bool _previewOpen;
     private long _lastDraw;
     private IslandLayout? _previewLayout;
     private IslandRenderer? _previewRenderer;
@@ -220,8 +219,6 @@ public sealed partial class SettingsForm : Form
         _preview.BackColor = Color.FromArgb(228, 235, 244);
         _preview.Paint += DrawPreview;
         _preview.Cursor = Cursors.Hand;
-        _preview.MouseEnter += (_, _) => { _previewOpen = true; _preview.Invalidate(); };
-        _preview.MouseLeave += (_, _) => { _previewOpen = false; _preview.Invalidate(); };
         _preview.Click += (_, _) =>
         {
             if (_previewLayout == null) return;
@@ -230,50 +227,36 @@ public sealed partial class SettingsForm : Form
         };
         page.Controls.Add(_preview);
         _style.Items.AddRange(["单行胶囊", "双行胶囊 · 显示名称"]);
-        _compact.Items.AddRange(["双指标胶囊", "极简胶囊"]);
         _position.Items.AddRange(["顶部居中", "顶部靠左", "顶部靠右"]);
-        foreach (var (key, name, _, _) in MetricLabelResolver.Items)
-        {
-            _left.Items.Add(new Option(name, key));
-            _right.Items.Add(new Option(name, key));
-        }
         _memory.Items.AddRange(["百分比", "已用容量"]);
         foreach (int ms in Intervals.Append(_cfg.RefreshMs).Distinct().Order())
             _interval.Items.Add(new Option(ms + (ms == 100 ? " ms · 实时" : " ms"), ms.ToString(CultureInfo.InvariantCulture)));
 
         LabelAt(page, "胶囊外观", 24, 133, 100, heading: true);
-        LabelAt(page, "悬停预览展开，单击预览翻页", 144, 133, 250);
+        LabelAt(page, "单击预览翻页", 144, 133, 250);
         Row(page, "展开样式", _style, 24, 167);
         Row(page, "展开字号 (px)", _fontSize, 24, 212);
-        Row(page, "收起样式", _compact, 24, 257);
-        Row(page, "左侧指标", _left, 24, 302);
-        Row(page, "右侧指标", _right, 24, 347);
-        Row(page, "界面缩放 (%)", _scale, 24, 392);
-        Row(page, "显存格式", _memory, 24, 437);
+        Row(page, "界面缩放 (%)", _scale, 24, 257);
+        Row(page, "显存格式", _memory, 24, 302);
+        Row(page, "刷新间隔", _interval, 24, 347);
+        Place(page, _animate, 24, 399);
+        Place(page, _hide, 188, 399);
+        LabelAt(page, "展开后按 Ctrl + 滚轮可调字号", 24, 440, 344, 40);
 
         LabelAt(page, "显示与交互", 397, 133, 300, heading: true);
-        Row(page, "刷新间隔", _interval, 397, 167);
-        Row(page, "显示器", _display, 397, 212);
-        Row(page, "停靠位置", _position, 397, 257);
-        Row(page, "悬停展开 (ms)", _enter, 397, 302);
-        Row(page, "离开收起 (ms)", _leave, 397, 347);
-        Place(page, _pin, 397, 395);
-        Place(page, _animate, 509, 395);
-        Place(page, _hide, 620, 395);
+        Row(page, "显示器", _display, 397, 167);
+        Row(page, "停靠位置", _position, 397, 212);
+        Row(page, "悬停展开 (ms)", _enter, 397, 257);
+        Row(page, "离开收起 (ms)", _leave, 397, 302);
+        Place(page, _pin, 397, 350);
+        Place(page, _edge, 548, 350);
         _boot.Enabled = false;
-        Place(page, _boot, 397, 474);
-        Place(page, _edge, 397, 438);
-        LabelAt(page, "指向顶边唤出，下移展开", 541, 430, 207, 36);
-        LabelAt(page, "展开时按 Ctrl + 滚轮可调字号", 24, 469, 344);
+        Place(page, _boot, 397, 399);
+        LabelAt(page, "悬停细线直接展开，移开自动收起", 397, 440, 344, 40);
 
         _style.SelectedIndexChanged += (_, _) => RebuildPreview();
         _fontSize.ValueChanged += (_, _) => RebuildPreview();
-        _fontSize.Enter += (_, _) => _preview.Invalidate();
-        _fontSize.Leave += (_, _) => _preview.Invalidate();
         _scale.ValueChanged += (_, _) => RebuildPreview();
-        _compact.SelectedIndexChanged += (_, _) => RebuildPreview();
-        _left.SelectedIndexChanged += (_, _) => RebuildPreview();
-        _right.SelectedIndexChanged += (_, _) => RebuildPreview();
         _memory.SelectedIndexChanged += (_, _) => RebuildPreview();
         _pin.CheckedChanged += (_, _) =>
         {
@@ -308,9 +291,6 @@ public sealed partial class SettingsForm : Form
     private void LoadDraft()
     {
         _style.SelectedIndex = _cfg.FloatBarSingleRow ? 0 : 1;
-        _compact.SelectedIndex = _cfg.FloatBarMinimal ? 1 : 0;
-        Choose(_left, _cfg.CompactLeft);
-        Choose(_right, _cfg.CompactRight);
         Choose(_interval, _cfg.RefreshMs.ToString(CultureInfo.InvariantCulture));
         _scale.Value = _cfg.FloatBarScale;
         _fontSize.Value = _cfg.ExpandedFontSize;
@@ -408,13 +388,9 @@ public sealed partial class SettingsForm : Form
     private void RebuildPreview()
     {
         if (_loading || IsDisposed) return;
-        _left.Enabled = _right.Enabled = _compact.SelectedIndex == 0;
         var draft = _cfg.DeepClone();
         draft.FloatBarScale = (int)_scale.Value;
         draft.ExpandedFontSize = (int)_fontSize.Value;
-        draft.FloatBarMinimal = !_left.Enabled;
-        draft.CompactLeft = ValueOf(_left);
-        draft.CompactRight = ValueOf(_right);
         draft.MemoryDisplayMode = _memory.SelectedIndex;
         draft.FloatBarPinned = _pin.Checked;
         draft.FloatBarSingleRow = _style.SelectedIndex == 0;
@@ -432,11 +408,10 @@ public sealed partial class SettingsForm : Form
     private void DrawPreview(object? sender, PaintEventArgs e)
     {
         if (_previewRenderer == null || _previewLayout == null || _previewImage == null) return;
-        bool expanded = _previewOpen || _pin.Checked || _fontSize.ContainsFocus;
-        var r = expanded ? _previewLayout.Bar : _previewLayout.Compact;
-        _previewRenderer.Apply(_frame, _previewPage, expanded);
+        var r = _previewLayout.Bar;
+        _previewRenderer.Apply(_frame, _previewPage);
         using (var g = Graphics.FromImage(_previewImage))
-            _previewRenderer.Draw(g, expanded ? 1 : 0, 0, _previewPage, default, null);
+            _previewRenderer.Draw(g, 1, 0, _previewPage, default, null);
         e.Graphics.DrawImageUnscaled(_previewImage, (_preview.Width - _previewLayout.Width) / 2,
             (_preview.Height - r.Height) / 2 - r.Top);
     }
@@ -449,12 +424,6 @@ public sealed partial class SettingsForm : Form
         {
             SelectPage(1);
             MessageBox.Show(this, "请至少选择一项展开时显示的指标。", Text);
-            return;
-        }
-        if (_compact.SelectedIndex == 0 && ValueOf(_left) == ValueOf(_right))
-        {
-            SelectPage(0);
-            MessageBox.Show(this, "请为收起的胶囊选择两个不同指标。", Text);
             return;
         }
         if (!ValidThresholds()) return;
@@ -472,9 +441,6 @@ public sealed partial class SettingsForm : Form
             _cfg.MonitorItems = items;
             _cfg.FloatBarPinned = _pin.Checked;
             _cfg.FloatBarSingleRow = _style.SelectedIndex == 0;
-            _cfg.FloatBarMinimal = _compact.SelectedIndex == 1;
-            _cfg.CompactLeft = ValueOf(_left);
-            _cfg.CompactRight = ValueOf(_right);
             _cfg.FloatBarScale = (int)_scale.Value;
             _cfg.ExpandedFontSize = (int)_fontSize.Value;
             _cfg.ExpandDelayMs = (int)_enter.Value;

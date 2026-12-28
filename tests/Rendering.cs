@@ -57,24 +57,34 @@ internal static partial class Program
         {
             var layout = new IslandLayout(cfg, 2560, dpi);
             using var renderer = new IslandRenderer(cfg, layout, history);
-            renderer.Apply(frame, 0, true);
+            renderer.Apply(frame, 0);
             using (var edge = new Bitmap(layout.Width, layout.Height, PixelFormat.Format32bppPArgb))
             {
                 using var g = Graphics.FromImage(edge);
                 renderer.Draw(g, 1, 0, 0, default, null);
-                renderer.Draw(g, 0, 0, 0, default, null, 1);
+                renderer.Draw(g, 0, 0, 0, default, null);
                 Check(edge.GetPixel(layout.Width / 2, 0).A > 0, "Grip touches first row of pixels");
-                Check(edge.GetPixel(layout.Width / 2, layout.EdgeGrip.Bottom).A == 0 &&
-                    edge.GetPixel(layout.Width / 2, layout.Compact.Bottom - 4).A == 0 &&
-                    edge.GetPixel(layout.EdgeGrip.Left - 2, 0).A == 0, "Title bar and empty edge pass through");
+                Check(edge.GetPixel(layout.Width / 2, layout.Grip.Bottom).A == 0 &&
+                    edge.GetPixel(layout.Width / 2, layout.BarTop + 8).A == 0 &&
+                    edge.GetPixel(layout.Grip.Left - 2, 0).A == 0, "Title bar and empty edge pass through");
+                Check(renderer.Bounds(0, 0) == layout.Grip && renderer.Bounds(1, 0) == layout.Bar,
+                    "Animation endpoints match the grip and the full bar");
+                bool clean = true;
+                for (int y = 0; y < edge.Height && clean; y++)
+                for (int x = 0; x < edge.Width; x++)
+                {
+                    if (layout.Grip.Contains(x, y) || edge.GetPixel(x, y).A == 0) continue;
+                    clean = false;
+                    break;
+                }
+                Check(clean, "Closing leaves no visible pixels outside the grip");
                 edge.Save(Path.Combine(dir, $"edge-{dpi}.png"), ImageFormat.Png);
             }
-            Capture($"compact-{dpi}", layout, renderer, 0, 0);
             Capture($"expanded-{dpi}", layout, renderer, 1, 0);
             Capture($"detail-{dpi}", layout, renderer, 1, 1);
             if (dpi == 96 || dpi == 192)
             {
-                Benchmark("compact", _ => (0f, 0f));
+                Benchmark("grip", _ => (0f, 0f));
                 Benchmark("expanded", _ => (1f, 0f));
                 Benchmark("transition", x => ((x % 50) / 49f, 0f));
                 Benchmark("chart", _ => (1f, 1f));
@@ -109,7 +119,7 @@ internal static partial class Program
             using var renderer = new IslandRenderer(draft, layout, history);
             for (int page = 0; page < layout.Pages.Length; page++)
             {
-                renderer.Apply(frame, page, true);
+                renderer.Apply(frame, page);
                 Capture($"font-{size}-{(single ? "single" : "double")}-{page}", layout, renderer, 1, 0, page);
             }
         }
@@ -117,7 +127,7 @@ internal static partial class Program
         var labelled = new IslandLayout(cfg, 2560, 120);
         using (var renderer = new IslandRenderer(cfg, labelled, history))
         {
-            renderer.Apply(frame, 0, true);
+            renderer.Apply(frame, 0);
             Capture("labelled", labelled, renderer, 1, 0);
         }
         cfg.FloatBarSingleRow = true;
@@ -126,13 +136,13 @@ internal static partial class Program
         using var all = new IslandRenderer(cfg, overflow, history);
         for (int page = 0; page < overflow.Pages.Length; page++)
         {
-            all.Apply(frame, page, true);
+            all.Apply(frame, page);
             Capture($"page-{page}", overflow, all, 1, 0, page);
         }
-        cfg.FloatBarMinimal = true;
-        var minimal = new IslandLayout(cfg, 1024, 96);
-        using var mini = new IslandRenderer(cfg, minimal, history);
-        Capture("minimal", minimal, mini, 0, 0);
+        cfg.HideAtEdge = false;
+        var floating = new IslandLayout(cfg, 1024, 96);
+        using var line = new IslandRenderer(cfg, floating, history);
+        Capture("floating-grip", floating, line, 0, 0);
 
         void Capture(string name, IslandLayout layout, IslandRenderer renderer, float progress, float detail, int page = 0)
         {
@@ -142,7 +152,7 @@ internal static partial class Program
                 renderer.Draw(graphics, progress, detail, page, default, detail > 0 ? "CPU.Load" : null);
             Check(bitmap.GetPixel(0, 0).A == 0, "Window corner passes through");
             var box = renderer.Bounds(progress, detail);
-            Check(bitmap.GetPixel(box.Width / 2 + box.Left, box.Height / 2 + box.Top).A >= 230, "Capsule fill");
+            Check(bitmap.GetPixel(box.Width / 2 + box.Left, box.Height / 2 + box.Top).A >= (progress > 0 ? 230 : 190), "Visible surface");
             bitmap.Save(Path.Combine(dir, name + ".png"), ImageFormat.Png);
         }
     }
@@ -153,25 +163,24 @@ internal static partial class Program
         var alternate = cfg.DeepClone();
         alternate.FloatBarSingleRow = false;
         var labelled = new IslandLayout(alternate, 2560, 120);
-        using var canvas = new Bitmap(plain.Width + 84, 456, PixelFormat.Format32bppPArgb);
+        using var canvas = new Bitmap(plain.Width + 84, 364, PixelFormat.Format32bppPArgb);
         using var backdrop = Graphics.FromImage(canvas);
         using var tint = new LinearGradientBrush(new Rectangle(Point.Empty, canvas.Size),
             Color.FromArgb(232, 240, 248), Color.FromArgb(209, 219, 237), 24f);
         backdrop.FillRectangle(tint, 0, 0, canvas.Width, canvas.Height);
-        Draw(plain, cfg, 0, 0, 0, 1);
-        Draw(plain, cfg, 28, 0, 0);
-        Draw(plain, cfg, 117, 1, 0);
-        Draw(labelled, alternate, 222, 1, 1);
+        Draw(plain, cfg, 0, 0, 0);
+        Draw(plain, cfg, 28, 1, 0);
+        Draw(labelled, alternate, 128, 1, 1);
         canvas.Save(Path.Combine(dir, "island.png"), ImageFormat.Png);
 
-        void Draw(IslandLayout layout, Settings draft, int y, int open, int details, int hidden = 0)
+        void Draw(IslandLayout layout, Settings draft, int y, int open, int details)
         {
             using var renderer = new IslandRenderer(draft, layout, history);
-            renderer.Apply(frame, 0, true);
+            renderer.Apply(frame, 0);
             using var surface = new Bitmap(layout.Width, layout.Height + details * layout.DetailHeight,
                 PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(surface))
-                renderer.Draw(g, open, details, 0, default, details > 0 ? "CPU.Load" : null, hidden);
+                renderer.Draw(g, open, details, 0, default, details > 0 ? "CPU.Load" : null);
             backdrop.DrawImageUnscaled(surface, (canvas.Width - surface.Width) / 2, y);
         }
     }

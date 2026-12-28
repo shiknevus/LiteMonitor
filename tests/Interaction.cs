@@ -45,8 +45,8 @@ internal static partial class Program
         var layout = Field<IslandLayout>(island, "_layout");
         var opening = Field<IslandMotion>(island, "_opening");
         var detail = Field<IslandMotion>(island, "_details");
-        Check(!opening.Moving && opening.Value == 0, "Initial island is compact");
-        Check(island.Size == new Size(layout.Width, layout.Height), "Layered surface size");
+        Check(!opening.Moving && opening.Value == 0, "Startup skips all numeric readings");
+        Check(island.Size == new Size(layout.Width, layout.Grip.Bottom), "Layered surface size");
         var area = Screen.PrimaryScreen!.WorkingArea;
         Check(island.Left == area.Left + (area.Width - island.Width) / 2, "Island centered");
 
@@ -59,7 +59,7 @@ internal static partial class Program
 
         var buffer = Field<LayeredBuffer>(island, "_buffer");
         Check(buffer.Present(island.Handle, island.Bounds, Field<Action<Graphics>>(island, "_draw")), "UpdateLayeredWindow");
-        Click(layout.Compact);
+        Click(layout.Grip);
         Pump(1000, () => !opening.Moving);
         Check(opening.Value == 1, "Click to expand");
         Click(layout.Pages[0][1].Bounds);
@@ -85,7 +85,7 @@ internal static partial class Program
         Pump(1000, () => !opening.Moving);
         Check(!config.FloatBarPinned && opening.Value == 0, "Manual close also unpins");
 
-        var dragOrigin = new MouseEventArgs(MouseButtons.Left, 1, layout.Width / 2, layout.Compact.Top + 4, 0);
+        var dragOrigin = new MouseEventArgs(MouseButtons.Left, 1, layout.Width / 2, layout.Grip.Top + 1, 0);
         Invoke(island, "OnMouseDown", dragOrigin);
         typeof(FloatBarForm).GetField("_dragging", Private)!.SetValue(island, true);
         Invoke(island, "MoveWithPointer", new Point(area.Left + 2, area.Top + 2));
@@ -180,7 +180,6 @@ internal static partial class Program
             "Preview font is independent of live settings");
         CaptureForm(settings, Path.Combine(dir, "settings-font.png"));
         Field<ComboBox>(settings, "_style").SelectedIndex = 1;
-        Field<ComboBox>(settings, "_compact").SelectedIndex = 1;
         Field<NumericUpDown>(settings, "_scale").Value = 150;
         Field<CheckBox>(settings, "_animate").Checked = false;
         Field<CheckBox>(settings, "_edge").Checked = false;
@@ -189,7 +188,7 @@ internal static partial class Program
         Field<Button>(settings, "_apply").PerformClick();
         Pump(200);
         var saved = SettingsHelper.Load();
-        Check(!saved.FloatBarSingleRow && saved.FloatBarMinimal && saved.FloatBarScale == 150, "Settings persisted");
+        Check(!saved.FloatBarSingleRow && saved.FloatBarScale == 150, "Settings persisted");
         Check(saved.ExpandedFontSize == 24 && config.ExpandedFontSize == 24, "Expanded type persists");
         Check(!saved.FloatBarAnimations && !saved.HideAtEdge && saved.FloatBarPinned && opening.Value == 1, "Apply without animation");
         layout = Field<IslandLayout>(island, "_layout");
@@ -229,7 +228,6 @@ internal static partial class Program
         _ = form.Handle;
         var layout = Field<IslandLayout>(form, "_layout");
         var opening = Field<IslandMotion>(form, "_opening");
-        var dock = Field<IslandMotion>(form, "_dock");
         var center = layout.Width / 2;
         var outside = form.PointToScreen(new Point(center, layout.Height + 25));
         void Move(int x, int y)
@@ -243,66 +241,79 @@ internal static partial class Program
             Invoke(form, "OnMouseLeave", EventArgs.Empty);
         }
         bool Hit(int x, int y) => (bool)Invoke(form, "HitSurface", new Point(x, y))!;
-        bool AtEdge() => dock.Value == 1 && form.Height == layout.EdgeGrip.Height && opening.Value == 0;
+        bool AtRest() => form.Height == layout.Grip.Bottom && opening.Value == 0 && !opening.Moving;
         pointer = outside;
-        Invoke(form, "OnShown", EventArgs.Empty);
-        Pump(2300, AtEdge);
-        Check(AtEdge() && form.Top == Screen.PrimaryScreen.WorkingArea.Top, "Idle startup docks at work-area edge");
-        Check(Hit(center, 0) && !Hit(center, layout.EdgeGrip.Bottom) && !Hit(layout.EdgeGrip.Left - 1, 0) &&
-            !Hit(center, layout.Compact.Top + 8), "Hidden island never intercepts title bar clicks");
+        Console.WriteLine($"Initial window {form.Bounds}, grip {layout.Grip}");
+        Check(AtRest() && form.Top == Screen.PrimaryScreen.WorkingArea.Top, "Startup docks immediately without preview");
+        Check(Hit(center, 0) && !Hit(center, layout.Grip.Bottom) && !Hit(layout.Grip.Left - 1, 0) &&
+            !Hit(center, layout.BarTop + 8), "Hidden island never intercepts title bar clicks");
         Move(center, 0);
         Leave();
         Pump(130);
-        Check(AtEdge(), "Fast pass over grip cancels reveal");
-        Move(center, 0);
-        Pump(700, () => dock.Value == 0);
+        Check(AtRest(), "Fast pass over grip cancels reveal");
+        Move(layout.Grip.Left - 1, 0);
         Pump(180);
-        Check(dock.Value == 0 && opening.Value == 0 && form.Height == layout.Height, "Edge hover reveals compact readings");
-        Check(Hit(center, layout.Compact.Top + 8) && !Hit(0, 0), "Compact hit target restored");
-        pointer = outside; // No mouse leave message is generated above the transparent gap.
-        Pump(800, AtEdge);
-        Check(AtEdge(), "Leaving the transparent gap still hides the island");
+        Check(AtRest(), "Empty edge cannot reveal the island");
         Move(center, 0);
-        Pump(600, () => dock.Value == 0);
-        Move(center, layout.Compact.Top + 7);
         Pump(900, () => opening.Value == 1);
-        Check(opening.Value == 1 && dock.Value == 0, "Entering compact surface expands metrics");
+        Pump(240);
+        Check(opening.Value == 1 && form.Height == layout.Height, "Hover at y=0 opens and holds all metrics directly");
+        Check(Hit(center, layout.BarTop + 8) && !Hit(0, 0), "Full bar is interactive");
+        pointer = form.PointToScreen(new Point(center, layout.BarTop - 1));
+        Pump(240);
+        Check(opening.Value == 1, "Transparent gap at the grip keeps the bar open");
+        cfg.CollapseDelayMs = 250;
+        pointer = form.PointToScreen(new Point(layout.Grip.Right + 1, 0));
+        Pump(155);
+        Check(opening.Target == 1, "Transparent exit respects the configured delay");
+        Pump(800, AtRest);
+        Check(AtRest(), "Sliding along the top edge hides the island without a mouse leave message");
+        cfg.CollapseDelayMs = 80;
+        Move(center, 0);
+        Pump(900, () => opening.Value == 1);
+        Move(center, layout.BarTop + 7);
+        Pump(200);
+        Check(opening.Value == 1, "Crossing the gap keeps metrics expanded");
         Leave();
-        Pump(900, AtEdge);
-        Check(AtEdge(), "Expanded metrics retract after leave");
+        Pump(900, AtRest);
+        Check(AtRest(), "Expanded metrics retract directly to the line after leave");
         var click = new MouseEventArgs(MouseButtons.Left, 1, center, 0, 0);
         pointer = form.PointToScreen(new Point(center, 0));
         Invoke(form, "OnMouseDown", click);
         Invoke(form, "OnMouseUp", click);
         Pump(800, () => opening.Value == 1);
-        Check(opening.Value == 1 && dock.Value == 0, "Clicking the edge goes straight to full metrics");
+        Check(opening.Value == 1, "Clicking the edge goes straight to full metrics");
         cfg.FloatBarAnimations = false;
         cfg.FloatBarPinned = true;
         form.ApplySettingsChange();
         Leave();
         Pump(200);
-        Check(opening.Value == 1 && dock.Value == 0, "Pinned island stays expanded");
+        Check(opening.Value == 1, "Pinned island stays expanded");
         cfg.FloatBarPinned = false;
         form.ApplySettingsChange();
-        Pump(600, AtEdge);
-        Check(AtEdge(), "Unpinning resumes hiding");
+        Pump(600, AtRest);
+        Check(AtRest(), "Unpinning resumes hiding");
         cfg.HideAtEdge = false;
         form.ApplySettingsChange();
-        Pump(180);
-        Check(opening.Value == 0 && dock.Value == 0 && form.Height == layout.Height, "Disable auto-hide restores compact mode");
+        layout = Field<IslandLayout>(form, "_layout");
+        Check(AtRest() && layout.Grip.Top > 0 && !Hit(center, 0) && Hit(center, layout.Grip.Top) &&
+            !Hit(center, layout.Grip.Bottom), "Turning off edge hiding leaves only a floating line");
+        Move(center, layout.Grip.Top);
+        Pump(400, () => opening.Value == 1);
+        Check(opening.Value == 1, "Floating line also opens all metrics");
+        Leave();
+        Pump(400, AtRest);
+        Check(AtRest(), "Floating line restored");
         cfg.HideAtEdge = true;
-        cfg.FloatBarMinimal = true;
         cfg.ExpandDelayMs = cfg.CollapseDelayMs = 0;
         form.ApplySettingsChange();
-        Pump(400, AtEdge);
-        Check(AtEdge(), "Zero-delay minimal mode hides");
+        layout = Field<IslandLayout>(form, "_layout");
+        Check(AtRest(), "Zero delay starts hidden");
         Move(center, 0);
-        Check(dock.Value == 0 && opening.Value == 0, "Zero-delay minimal reveal");
-        Move(center, layout.BarTop + 2);
-        Check(opening.Value == 1, "Zero-delay reveal expands");
+        Check(opening.Value == 1 && form.Height == layout.Height, "Zero delay directly opens full bar");
         Leave();
-        Pump(400, AtEdge);
-        Check(AtEdge(), "Zero-delay dismissal");
+        Pump(400, AtRest);
+        Check(AtRest(), "Zero-delay dismissal");
     }
 
     private static void Soak()

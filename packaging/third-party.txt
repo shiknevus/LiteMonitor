@@ -6,7 +6,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Third-party libraries retain their respective licenses. See the notices accompanying the installed application.
 
-LiteMonitor 胶囊灵动岛 1.5.0-island
+LiteMonitor 胶囊灵动岛 1.5.1-island
 
 本版本基于 shiknevus/LiteMonitor，保留原作者 Diorser 的项目署名及 MIT 许可声明。
 https://github.com/shiknevus/LiteMonitor/tree/b6ab0d46ced9a3265c4fbcf0d2c291f3c83f963e

@@ -14,7 +14,7 @@ internal sealed class IslandRenderer : IDisposable
 {
     private readonly Settings _cfg;
     private readonly IslandLayout _layout;
-    private readonly Font _number, _numberSmall, _expandedUnit, _expandedLabel, _unit, _label, _compact, _small, _caption;
+    private readonly Font _number, _numberSmall, _expandedUnit, _expandedLabel, _unit, _label, _small, _caption;
     private readonly StringFormat _format = new(StringFormat.GenericTypographic)
     {
         FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter,
@@ -42,7 +42,6 @@ internal sealed class IslandRenderer : IDisposable
         _numberSmall = FontAt("Segoe UI Semibold", 14f * layout.TextScale);
         _expandedUnit = FontAt("Segoe UI", 12f * layout.TextScale);
         _expandedLabel = FontAt("Microsoft YaHei UI", 12f * layout.TextScale);
-        _compact = FontAt("Segoe UI Semibold", 15f);
         _unit = FontAt("Segoe UI", 12f);
         _small = FontAt("Segoe UI Semibold", 11f);
         _label = FontAt("Microsoft YaHei UI", 12f);
@@ -55,17 +54,11 @@ internal sealed class IslandRenderer : IDisposable
     private int Px(float size) => _layout.Px(size);
     private Font FontAt(string family, float size) => new(family, Math.Max(1, Px(size)), FontStyle.Regular, GraphicsUnit.Pixel);
 
-    public bool Apply(SampleFrame? sample, int page, bool expanded)
+    public bool Apply(SampleFrame? sample, int page)
     {
         _sample = sample;
         bool changed = false;
-        if (expanded)
-            foreach (var cell in _layout.Pages[page]) changed |= UpdateReading(cell.Key);
-        if (!_cfg.FloatBarMinimal)
-        {
-            changed |= UpdateReading(_cfg.CompactLeft);
-            changed |= UpdateReading(_cfg.CompactRight);
-        }
+        foreach (var cell in _layout.Pages[page]) changed |= UpdateReading(cell.Key);
         return changed;
     }
 
@@ -113,41 +106,24 @@ internal sealed class IslandRenderer : IDisposable
 
     public Rectangle Bounds(float progress, float detail)
     {
-        var compact = _layout.Compact;
+        var grip = _layout.Grip;
         var bar = _layout.Bar;
-        int width = Lerp(compact.Width, bar.Width, progress);
-        return new Rectangle(Lerp(compact.Left, bar.Left, progress), bar.Top, width,
-            Lerp(compact.Height, bar.Height, progress) + (int)Math.Round(_layout.DetailHeight * detail * progress));
+        // Spread first so the text is already close to its final width as it fades in.
+        float spread = 1 - (1 - progress) * (1 - progress);
+        return new Rectangle(Lerp(grip.Left, bar.Left, spread), Lerp(grip.Top, bar.Top, progress),
+            Lerp(grip.Width, bar.Width, spread),
+            Lerp(grip.Height, bar.Height, progress) + (int)Math.Round(_layout.DetailHeight * detail * progress));
     }
 
-    public void Draw(Graphics g, float progress, float detail, int page, IslandHit hover, string? selected,
-        float hidden = 0)
+    public void Draw(Graphics g, float progress, float detail, int page, IslandHit hover, string? selected)
     {
         Prepare(g);
-        if (hidden == 0)
+        if (progress == 0)
         {
-            DrawCapsule(g, progress, detail, page, hover, selected);
+            ClearTransition();
+            DrawGrip(g, 0.8f);
             return;
         }
-        if (hidden < 1)
-        {
-            var state = g.Save();
-            g.TranslateTransform(0, -_layout.SlideOffset(hidden));
-            DrawCapsule(g, progress, detail, page, hover, selected);
-            g.Restore(state);
-        }
-        else ClearTransition();
-
-        if (hidden <= 0.8f) return;
-        var grip = _layout.EdgeGrip;
-        float fade = (hidden - 0.8f) * 4;
-        using var accent = new LinearGradientBrush(grip, Fade(Aqua, fade), Fade(Lilac, fade), 0f);
-        using var shape = Rounded(grip, 0, grip.Height);
-        g.FillPath(accent, shape);
-    }
-
-    private void DrawCapsule(Graphics g, float progress, float detail, int page, IslandHit hover, string? selected)
-    {
         var bounds = Bounds(progress, 0);
         int radius = bounds.Height / 2;
         using var mask = Rounded(bounds, radius, radius);
@@ -157,14 +133,14 @@ internal sealed class IslandRenderer : IDisposable
         using (var border = new Pen(Color.FromArgb(58, 150, 163, 181), Math.Max(1f, _layout.Scale)))
             g.DrawPath(border, mask);
 
-        if (progress < 0.38f)
-            DrawCompact(g, 1f - progress / 0.38f);
+        if (progress < 0.25f) DrawGrip(g, 0.8f * (1 - progress / 0.25f));
+        float reveal = _layout.SingleRow ? 0.42f : 0.68f;
         if (progress == 1f)
         {
             ClearTransition();
             DrawContent(g, page, hover, selected, detail);
         }
-        else if (progress > 0.38f)
+        else if (progress > reveal)
         {
             // Draw expensive vector icons and glyphs just once per transition.
             if (_transition == null)
@@ -177,8 +153,9 @@ internal sealed class IslandRenderer : IDisposable
             var st = g.Save();
             g.SetClip(mask, CombineMode.Intersect);
             using var attributes = new ImageAttributes();
-            attributes.SetColorMatrix(new ColorMatrix { Matrix33 = (progress - 0.38f) / 0.62f });
-            g.DrawImage(_transition, new Rectangle(0, -Px((1f - progress) * 6), _layout.Width, _layout.Height),
+            attributes.SetColorMatrix(new ColorMatrix { Matrix33 = (progress - reveal) / (1 - reveal) });
+            int offsetY = bounds.Top - _layout.BarTop + (bounds.Height - _layout.BarHeight) / 2;
+            g.DrawImage(_transition, new Rectangle(0, offsetY, _layout.Width, _layout.Height),
                 0, 0, _layout.Width, _layout.Height, GraphicsUnit.Pixel, attributes);
             // Fade the reveal at the curved ends while the capsule grows.
             int edge = Math.Min(bounds.Width / 3, Px(36));
@@ -189,7 +166,6 @@ internal sealed class IslandRenderer : IDisposable
             using (var fog = new LinearGradientBrush(right, Color.Transparent, shade, 0f)) g.FillRectangle(fog, right);
             g.Restore(st);
         }
-        else if (progress <= 0) ClearTransition();
     }
 
     private static void Prepare(Graphics g)
@@ -200,32 +176,12 @@ internal sealed class IslandRenderer : IDisposable
         g.CompositingQuality = CompositingQuality.HighSpeed;
     }
 
-    private void DrawCompact(Graphics g, float alpha)
+    private void DrawGrip(Graphics g, float alpha)
     {
-        var r = _layout.Compact;
-        if (_cfg.FloatBarMinimal)
-        {
-            int h = Math.Max(1, Px(3));
-            var line = new Rectangle(r.X + Px(45), r.Y + (r.Height - h) / 2, r.Width - Px(90), h);
-            using var accent = new LinearGradientBrush(line, Fade(Aqua, alpha), Fade(Lilac, alpha), 0f);
-            using var path = Rounded(line, h / 2, h / 2);
-            g.FillPath(accent, path);
-            return;
-        }
-        int split = r.Left + Px(8 + IslandLayout.CompactWidth(_cfg.CompactLeft));
-        using var divider = new Pen(Color.FromArgb((int)(50 * alpha), Color.White));
-        g.DrawLine(divider, split, r.Top + Px(9), split, r.Bottom - Px(9));
-        DrawPair(_cfg.CompactLeft, r.Left + Px(6), split);
-        DrawPair(_cfg.CompactRight, split, r.Right - Px(6));
-
-        void DrawPair(string key, int left, int right)
-        {
-            if (!_readings.TryGetValue(key, out var reading)) return;
-            int icon = Px(15), x = left + Px(7);
-            IslandIcons.DrawMetricIcon(g, key, new Rectangle(x, r.Y + (r.Height - icon) / 2, icon, icon), Fade(reading.Accent, alpha));
-            var area = Rectangle.FromLTRB(x + icon + Px(2), r.Top, right - Px(6), r.Bottom);
-            DrawValue(g, area, reading, _compact, _unit, alpha);
-        }
+        var grip = _layout.Grip;
+        using var accent = new LinearGradientBrush(grip, Fade(Aqua, alpha), Fade(Lilac, alpha), 0f);
+        using var shape = Rounded(grip, grip.Top == 0 ? 0 : grip.Height / 2, grip.Height);
+        g.FillPath(accent, shape);
     }
 
     private void DrawContent(Graphics g, int page, IslandHit hover, string? selected, float detail)
@@ -252,7 +208,7 @@ internal sealed class IslandRenderer : IDisposable
                 IslandIcons.DrawMetricIcon(g, cell.Key, new Rectangle(box.Left + inset, box.Top + (box.Height - size) / 2,
                     size, size), reading.Accent);
                 var numberBox = Rectangle.FromLTRB(box.Left + inset + size + Px(2), box.Top, box.Right - Px(6), box.Bottom);
-                DrawValue(g, numberBox, reading, _number, _expandedUnit, 1f);
+                DrawValue(g, numberBox, reading);
                 g.DrawLine(separator, box.Right, box.Top + Px(9), box.Right, box.Bottom - Px(9));
                 continue;
             }
@@ -268,7 +224,7 @@ internal sealed class IslandRenderer : IDisposable
             TextAt(g, cell.Label, _expandedLabel, Muted,
                 new Rectangle(icon.Right + Px(4), top, labelWidth, firstLine));
             DrawValue(g, new Rectangle(box.Left + Px(3), top + firstLine, box.Width - Px(6), _layout.TextPx(22)),
-                reading, _number, _expandedUnit, 1f);
+                reading);
             g.DrawLine(separator, box.Right, box.Top + Px(11), box.Right, box.Bottom - Px(11));
         }
         foreach (var (action, rect) in _layout.Tools)
@@ -300,26 +256,24 @@ internal sealed class IslandRenderer : IDisposable
             DrawDetail(g, selected, item, detail);
     }
 
-    private void DrawValue(Graphics g, Rectangle area, Reading reading, Font digits, Font units, float alpha)
+    private void DrawValue(Graphics g, Rectangle area, Reading reading)
     {
-        bool expanded = digits == _number;
-        int gap = reading.Unit.Length == 0 ? 0 : expanded ? _layout.TextPx(3) : Px(3);
-        int unitWidth = reading.Unit.Length == 0 ? 0 : Measure(g, reading.Unit, units) + Px(1);
+        var digits = _number;
+        int gap = reading.Unit.Length == 0 ? 0 : _layout.TextPx(3);
+        int unitWidth = reading.Unit.Length == 0 ? 0 : Measure(g, reading.Unit, _expandedUnit) + Px(1);
         int valueWidth = Measure(g, reading.Value, digits);
         if (valueWidth + unitWidth + gap > area.Width)
         {
-            digits = expanded ? _numberSmall : _caption;
-            if (!expanded) units = _small;
-            unitWidth = reading.Unit.Length == 0 ? 0 : Measure(g, reading.Unit, units) + Px(1);
+            digits = _numberSmall;
             valueWidth = Measure(g, reading.Value, digits);
         }
         var total = valueWidth + gap + unitWidth;
         int x = area.Left + Math.Max(0, (area.Width - total) / 2);
-        TextAt(g, reading.Value, digits, Fade(reading.Text, alpha),
+        TextAt(g, reading.Value, digits, reading.Text,
             new Rectangle(x, area.Y, Math.Min(area.Width - gap - unitWidth, valueWidth + 1), area.Height));
         if (unitWidth > 0)
-            TextAt(g, reading.Unit, units, Fade(Muted, alpha), new Rectangle(x + valueWidth + gap,
-                area.Y + (expanded ? _layout.TextPx(1.5f) : Px(1.5f)), unitWidth, area.Height));
+            TextAt(g, reading.Unit, _expandedUnit, Muted, new Rectangle(x + valueWidth + gap,
+                area.Y + _layout.TextPx(1.5f), unitWidth, area.Height));
     }
 
     private void DrawDetail(Graphics g, string key, Reading reading, float progress)
@@ -462,7 +416,6 @@ internal sealed class IslandRenderer : IDisposable
         _numberSmall.Dispose();
         _expandedUnit.Dispose();
         _expandedLabel.Dispose();
-        _compact.Dispose();
         _unit.Dispose();
         _small.Dispose();
         _label.Dispose();

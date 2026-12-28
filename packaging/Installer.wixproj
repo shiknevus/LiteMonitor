@@ -1,7 +1,7 @@
 <Project Sdk="WixToolset.Sdk/5.0.2">
   <PropertyGroup>
     <InstallerPlatform>x64</InstallerPlatform>
-    <OutputName>LiteMonitor_v1.5.0-island-win-x64</OutputName>
+    <OutputName>LiteMonitor_v1.5.1-island-win-x64</OutputName>
     <Cultures>zh-CN</Cultures>
     <AppDir Condition="'$(AppDir)' == ''">$(MSBuildThisFileDirectory)..\artifacts\standalone</AppDir>
     <DefineConstants>AppDir=$(AppDir)</DefineConstants>

@@ -22,12 +22,9 @@ internal sealed class IslandLayout
     public int BarHeight => Px(BarSize(SingleRow, TextScale));
     public int Margin => Px(7);
     public Rectangle Bar => new(Margin, BarTop, Width - Margin * 2, BarHeight);
-    public Rectangle Compact { get; private set; }
     // Draw the grip inside the current work area. Moving the window above
     // it would put the island on a vertically adjacent monitor.
-    public Rectangle EdgeGrip { get; private set; }
-    public Rectangle EdgeZone => new(Compact.Left, 0, Compact.Width, EdgeGrip.Height);
-    public int SlideOffset(float hidden) => (int)Math.Round((Compact.Bottom + 1) * hidden);
+    public Rectangle Grip { get; private set; }
     public MetricCell[][] Pages { get; }
     public IReadOnlyDictionary<IslandAction, Rectangle> Tools { get; }
     public int Px(float logical) => (int)Math.Round(logical * Scale);
@@ -72,12 +69,9 @@ internal sealed class IslandLayout
         }
         int content = Math.Max(lo, Px(132));
         Width = Math.Min(workWidth, fixedWidth + content);
-        int compactWidth = cfg.FloatBarMinimal ? Px(152) :
-            Px(CompactWidth(cfg.CompactLeft) + CompactWidth(cfg.CompactRight) + 16);
-        compactWidth = Math.Min(Width - Margin * 2, compactWidth);
-        Compact = new Rectangle((Width - compactWidth) / 2, BarTop, compactWidth, Px(cfg.FloatBarMinimal ? 10 : 34));
-        int grip = Math.Min(compactWidth, Px(92));
-        EdgeGrip = new Rectangle((Width - grip) / 2, 0, grip, Math.Max(2, Px(3)));
+        int gripWidth = Math.Min(Bar.Width, Px(cfg.HideAtEdge ? 92 : 112));
+        Grip = new Rectangle((Width - gripWidth) / 2, cfg.HideAtEdge ? 0 : BarTop,
+            gripWidth, Math.Max(2, Px(cfg.HideAtEdge ? 3 : 6)));
 
         var pages = new List<MetricCell[]>();
         for (int first = 0; first < items.Length;)
@@ -113,14 +107,6 @@ internal sealed class IslandLayout
         Tools = tools;
     }
 
-    internal static int CompactWidth(string key) => key switch
-    {
-        "DASH.Uptime" => 108,
-        "SYS.Power" => 116,
-        "NET.Down" or "NET.Up" or "DISK.Read" or "DISK.Write" or "BAT.Percent" or "FAN.1" or "FAN.2" => 110,
-        _ => 98
-    };
-
     private int CellWidth(string key) => SingleRow ? key switch
     {
         "CPU.Load" or "GPU.Load" => 88,
@@ -155,7 +141,7 @@ internal sealed class IslandLayout
 
     public IslandHit Hit(Point point, int page, bool expanded, bool detail)
     {
-        if (!expanded) return Compact.Contains(point) ? new(IslandAction.Body) : default;
+        if (!expanded) return Grip.Contains(point) ? new(IslandAction.Body) : default;
         foreach (var pair in Tools)
             if (pair.Value.Contains(point)) return new IslandHit(pair.Key);
         foreach (var cell in Pages[page])
@@ -164,11 +150,10 @@ internal sealed class IslandLayout
         return new IslandHit(IslandAction.Body);
     }
 
-    public void AlignCompact(int center)
+    public void AlignGrip(int center)
     {
-        int x = (int)Math.Clamp((long)center - Compact.Width / 2, Bar.Left, Bar.Right - Compact.Width);
-        Compact = new Rectangle(x, Compact.Y, Compact.Width, Compact.Height);
-        EdgeGrip = new Rectangle(x + (Compact.Width - EdgeGrip.Width) / 2, 0, EdgeGrip.Width, EdgeGrip.Height);
+        int x = (int)Math.Clamp((long)center - Grip.Width / 2, Bar.Left, Bar.Right - Grip.Width);
+        Grip = new Rectangle(x, Grip.Y, Grip.Width, Grip.Height);
     }
 
     public Point Arrange(Settings cfg, Rectangle area)
@@ -176,10 +161,10 @@ internal sealed class IslandLayout
         var origin = Position(cfg, area, Width, Px(10));
         switch (cfg.FloatBarPosition)
         {
-            case "top_left": AlignCompact(0); break;
-            case "top_right": AlignCompact(Width); break;
+            case "top_left": AlignGrip(0); break;
+            case "top_right": AlignGrip(Width); break;
             case "custom" when cfg.FloatBarAnchorX is int anchor:
-                AlignCompact(Math.Clamp(anchor, area.Left, area.Right) - origin.X);
+                AlignGrip(Math.Clamp(anchor, area.Left, area.Right) - origin.X);
                 break;
         }
         return origin;

@@ -43,7 +43,8 @@ internal static partial class Program
         var dir = Directory.CreateTempSubdirectory("LiteMonitor-Bundle-");
         var exe = source.CopyTo(Path.Combine(dir.FullName, source.Name));
         File.WriteAllText(Path.Combine(dir.FullName, "settings.json"), """
-            {"FloatBarPosition":"top_left","FloatBarMinimal":true,"FloatBarScale":80,"RefreshMs":100}
+            {"FloatBarPosition":"top_left","FloatBarMinimal":false,"CompactLeft":"NET.Down",
+             "CompactRight":"NET.Up","FloatBarScale":80,"RefreshMs":100}
             """);
         var info = new ProcessStartInfo(exe.FullName)
         {
@@ -54,10 +55,10 @@ internal static partial class Program
         {
             Check(SpinWait.SpinUntil(() => app.HasExited || FindIsland(app) != IntPtr.Zero, 15000) && !app.HasExited,
                 "Main window created");
-            Thread.Sleep(4000);
+            Thread.Sleep(250);
             var window = FindIsland(app);
             Check(!app.HasExited && window != IntPtr.Zero && !IsHungAppWindow(window), "Main window responsive");
-            Check(GetWindowRect(window, out var idle) && idle.Bottom - idle.Top is >= 2 and <= 12, "Startup hides to the top edge");
+            Check(GetWindowRect(window, out var idle) && idle.Bottom - idle.Top is >= 2 and <= 12, "Startup immediately displays only the edge grip even with previous settings");
             using var other = Process.Start(info)!;
             Check(other.WaitForExit(5000) && other.ExitCode == 0, "Second launch exits cleanly");
             Check(SpinWait.SpinUntil(() => GetWindowRect(window, out var open) &&

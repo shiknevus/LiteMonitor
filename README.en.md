@@ -1,19 +1,19 @@
 # LiteMonitor · Capsule
 
-[中文说明和完整测试命令](README.md) · Windows x64 · .NET 8 · [Download 1.5.0-island](https://github.com/shiknevus/LiteMonitor/releases/tag/v1.5.0-island)
+[中文说明和完整测试命令](README.md) · Windows x64 · .NET 8 · [Download 1.5.1-island](https://github.com/shiknevus/LiteMonitor/releases/tag/v1.5.1-island)
 
-The capsule slides into the top edge when idle. Hover over the thin line to see two readings, move down to expand the full panel, or click the line to open it immediately. Click a metric to inspect the last minute of readings. The interface is in Simplified Chinese.
+The capsule slides into the top edge when idle. Hover over the thin line or click it to open the full panel. Move away to hide it again. Click a metric to inspect the last minute of readings. The interface is in Simplified Chinese.
 
-![Compact, expanded and two-row views with sample readings](resources/screenshots/island.png)
+![Edge grip, single-row and two-row views with sample readings](resources/screenshots/island.png)
 
 ## Run
 
 Exit older copies from the tray. Install the self-contained MSI and open LiteMonitor from Start, or extract the portable ZIP to a writable directory and run `LiteMonitor.exe` with .NET Desktop Runtime 8 x64 installed. Both downloads are unsigned. Compare the SHA-256 hashes with the release page. The app requests administrator privileges to access hardware.
 
 - Right-click the capsule or tray icon to open settings. Double-click the tray icon to reveal the island.
-- Choose a single line or a labeled two-row layout, adjust zoom from 80% to 180%, or choose a minimal resting capsule.
-- Set expanded text to 12–32 px in settings or hold Ctrl and scroll over the expanded capsule. The default is 16 px. The compact font stays the same. Larger text uses additional pages where needed.
-- Disable edge hiding to keep the compact capsule visible. Launching the same copy again reveals the existing window.
+- Choose a single line or a labeled two-row layout and adjust zoom from 80% to 180%. The settings preview always shows the expanded view.
+- Set expanded text to 12–32 px in settings or hold Ctrl and scroll over the expanded capsule. The default is 16 px. Larger text uses additional pages where needed.
+- Disable edge hiding for a thicker line slightly below the top edge. Launching the same copy again reveals the existing window.
 - Pin the expanded view, drag across displays, and use the page indicator or mouse wheel when metrics exceed the available width.
 - Select from 27 metrics. Use Ctrl + Up / Down to reorder them. Missing values display as `—` with a reason.
 - RAM used and RAM percentage share one Windows sample and can be displayed together. VRAM format has a separate control.

@@ -37,12 +37,7 @@ internal static class SettingsHelper
         {
             foreach (var item in s.MonitorItems)
                 if (item != null && MetricLabelResolver.CanonicalKey(item.Key) == "MEM.Load") item.Key = "MEM.Percent";
-            if (MetricLabelResolver.CanonicalKey(s.CompactLeft) == "MEM.Load") s.CompactLeft = "MEM.Percent";
-            if (MetricLabelResolver.CanonicalKey(s.CompactRight) == "MEM.Load") s.CompactRight = "MEM.Percent";
         }
-        s.CompactLeft = MetricLabelResolver.CanonicalKey(s.CompactLeft) ?? "NET.Down";
-        s.CompactRight = MetricLabelResolver.CanonicalKey(s.CompactRight) ?? "NET.Up";
-        if (s.CompactLeft == s.CompactRight) s.CompactRight = s.CompactLeft == "NET.Up" ? "NET.Down" : "NET.Up";
         s.PreferredGpu ??= "";
         s.PreferredNetwork ??= "";
         s.PreferredDisk ??= "";
