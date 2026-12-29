@@ -27,14 +27,23 @@ internal static class MetricUtils
         _ => MetricType.Percent
     };
 
+    // The island draws each time suffix separately. Plain text keeps the same compact notation.
+    internal static (string Major, string MajorUnit, string Minor, string MinorUnit) UptimeParts(float seconds)
+    {
+        var span = TimeSpan.FromSeconds(Math.Clamp(seconds, 0, 3153600000f));
+        return span.Days > 0
+            ? ($"{span.Days}", "d", $"{span.Hours:00}", "h")
+            : ($"{span.Hours}", "h", $"{span.Minutes:00}", "m");
+    }
+
     public static (string Value, string Unit) FormatReading(string key, float? reading, Settings cfg, bool estimated = false)
     {
         if (reading is not float value || !float.IsFinite(value)) return ("—", "");
         switch (GetType(key))
         {
             case MetricType.Uptime:
-                var span = TimeSpan.FromSeconds(Math.Clamp(value, 0, 3153600000f));
-                return span.Days > 0 ? ($"{span.Days}d {span.Hours:00}h", "") : ($"{span.Hours}h {span.Minutes:00}m", "");
+                var time = UptimeParts(value);
+                return ($"{time.Major}{time.MajorUnit} {time.Minor}{time.MinorUnit}", "");
             case MetricType.DataSpeed:
                 return Size(value, Rates);
             case MetricType.DataSize:

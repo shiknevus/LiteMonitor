@@ -31,6 +31,7 @@ internal static partial class Program
     private static void Render(string dir)
     {
         Directory.CreateDirectory(dir);
+        CheckSmallText();
         var cfg = new Settings();
         cfg.Normalize();
         Settings.DetectedRamTotalGB = 32;
@@ -52,12 +53,17 @@ internal static partial class Program
         var history = new Dictionary<string, MetricHistory>();
         var trace = history["CPU.Load"] = new MetricHistory();
         var power = history["SYS.Power"] = new MetricHistory();
+        var uptime = history["DASH.Uptime"] = new MetricHistory();
+        var flatTraffic = history["DATA.DayDown"] = new MetricHistory();
+        flatTraffic.Push(59900, values["DATA.DayDown"]);
+        flatTraffic.Push(60000, values["DATA.DayDown"]);
         for (int i = 0; i <= 600; i++)
         {
             float load = 22 + 6 * MathF.Sin(i * 0.08f) + 3 * MathF.Cos(i * 0.27f) +
                 34 * MathF.Pow(MathF.Abs(MathF.Sin(i * 0.027f)), 20);
             trace.Push(i * 100, load);
             power.Push(i * 100, 38 + 0.8f * load);
+            uptime.Push(i * 100, 36540 + i / 10);
         }
         foreach (int dpi in new[] { 96, 120, 144, 192 })
         {
@@ -127,9 +133,29 @@ internal static partial class Program
             {
                 renderer.Apply(frame, page);
                 Capture($"font-{size}-{(single ? "single" : "double")}-{page}", layout, renderer, 1, 0, page);
-                if (single && size == 12 && layout.Pages[page].Any(cell => cell.Key == "SYS.Power"))
-                    Capture("power-detail", layout, renderer, 1, 1, page, "SYS.Power");
+                if (single && layout.Pages[page].Any(cell => cell.Key == "SYS.Power"))
+                    Capture(size == 12 ? "power-detail" : $"power-detail-{size}", layout, renderer, 1, 1, page, "SYS.Power");
+                if (single && size == 12 && layout.Pages[page].Any(cell => cell.Key == "DATA.DayDown"))
+                    Capture("flat-traffic", layout, renderer, 1, 1, page, "DATA.DayDown");
+                if (single && size == 12 && layout.Pages[page].Any(cell => cell.Key == "DASH.Uptime"))
+                {
+                    Check(renderer.Tooltip("DASH.Uptime").Contains("10h 10m", StringComparison.Ordinal),
+                        "Uptime keeps both unit suffixes in plain text");
+                    Capture("uptime-detail", layout, renderer, 1, 1, page, "DASH.Uptime");
+                }
             }
+        }
+        foreach (int size in new[] { 12, 32 })
+        {
+            var compact = cfg.DeepClone();
+            compact.MonitorItems = [new() { Key = "SYS.Power", VisibleInPanel = true }];
+            compact.ExpandedFontSize = size;
+            compact.FloatBarSingleRow = true;
+            var narrow = new IslandLayout(compact, 1920, 96);
+            Check(narrow.StackDetail == (size == 32), "Move the graph below large readings on narrow bars");
+            using var renderer = new IslandRenderer(compact, narrow, history);
+            renderer.Apply(frame, 0);
+            Capture($"power-narrow-{size}", narrow, renderer, 1, 1, 0, "SYS.Power");
         }
         cfg.FloatBarSingleRow = false;
         var labelled = new IslandLayout(cfg, 2560, 120);
@@ -158,11 +184,64 @@ internal static partial class Program
             using var bitmap = new Bitmap(layout.Width, layout.Height + (detail > 0 ? layout.DetailHeight : 0),
                 PixelFormat.Format32bppPArgb);
             using (var graphics = Graphics.FromImage(bitmap))
+            {
                 renderer.Draw(graphics, progress, detail, page, default, detail > 0 ? key : null);
+                if (progress == 1 && detail == 0 && page == 0) CheckReadingFonts(graphics, renderer);
+            }
             Check(bitmap.GetPixel(0, 0).A == 0, "Window corner passes through");
             var box = renderer.Bounds(progress, detail);
             Check(bitmap.GetPixel(box.Width / 2 + box.Left, box.Height / 2 + box.Top).A >= (progress > 0 ? 230 : 190), "Visible surface");
             bitmap.Save(Path.Combine(dir, name + ".png"), ImageFormat.Png);
+        }
+    }
+
+    private static void CheckSmallText()
+    {
+        using var mask = new IslandTextMask();
+        using var bitmap = new Bitmap(200, 32, PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(bitmap);
+        using var format = StringFormat.GenericTypographic;
+        using var font = new Font("Segoe UI Semibold", 11, FontStyle.Regular, GraphicsUnit.Pixel);
+        var area = new Rectangle(4, 4, 80, 24);
+        mask.Draw(g, "99.9 %", font, Color.Red, area, format);
+        g.Clear(Color.Transparent);
+        mask.Draw(g, "RPM", font, Color.White, area, format);
+        bool solid = false, smooth = false, clean = true;
+        for (int y = 0; y < bitmap.Height; y++)
+        for (int x = 0; x < bitmap.Width; x++)
+        {
+            var pixel = bitmap.GetPixel(x, y);
+            if (pixel.A == 0) continue;
+            solid |= pixel.A == 255;
+            smooth |= pixel.A is > 0 and < 255;
+            clean &= area.Contains(x, y) && pixel.R == pixel.G && pixel.G == pixel.B;
+        }
+        Check(solid && smooth, "Small text has solid strokes and antialiased edges");
+        Check(clean, "No color fringe or stale glyphs when the text surface is reused");
+        g.Clear(Color.Transparent);
+        mask.Draw(g, "CPU 使用率", font, Color.White, new Rectangle(0, 0, 200, 32), format);
+        g.Clear(Color.Transparent);
+        mask.Draw(g, "", font, Color.White, area, format);
+        Check(Enumerable.Range(0, area.Width).All(x => bitmap.GetPixel(area.X + x, area.Y + 7).A == 0),
+            "Empty text keeps the layered window transparent after resizing");
+    }
+
+    private static void CheckReadingFonts(Graphics graphics, IslandRenderer renderer)
+    {
+        var format = Field<StringFormat>(renderer, "_format");
+        var unit = Field<Font>(renderer, "_expandedUnit");
+        var label = Field<Font>(renderer, "_expandedLabel");
+        Check(label.Size == unit.Size, "Chinese labels follow the unit size in the bar and trend view");
+        Check(unit.Name == "Segoe UI Semibold" && unit.Size < Field<Font>(renderer, "_number").Size,
+            "Compact semibold units on the island");
+        foreach (var field in new[] { "_number", "_numberSmall" })
+        {
+            var font = Field<Font>(renderer, field);
+            Check(font.Bold, $"Keep readings bold at {font.Size}px");
+            float Width(char digit) => graphics.MeasureString(digit.ToString(), font, PointF.Empty, format).Width;
+            float zero = Width('0');
+            Check("123456789".All(digit => Math.Abs(Width(digit) - zero) < 0.01f),
+                $"Digits keep the unit stationary at {font.Size}px ({font.Name})");
         }
     }
 

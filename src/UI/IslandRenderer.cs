@@ -14,7 +14,8 @@ internal sealed class IslandRenderer : IDisposable
 {
     private readonly Settings _cfg;
     private readonly IslandLayout _layout;
-    private readonly Font _number, _numberSmall, _expandedUnit, _expandedLabel, _unit, _label, _small, _caption;
+    private readonly Font _number, _numberSmall, _expandedUnit, _expandedLabel, _unit;
+    private readonly IslandTextMask _textMask = new();
     private readonly StringFormat _format = new(StringFormat.GenericTypographic)
     {
         FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter,
@@ -25,10 +26,16 @@ internal sealed class IslandRenderer : IDisposable
     private readonly Dictionary<string, MetricHistory> _history;
     private Bitmap? _transition;
     private SampleFrame? _sample;
-    private readonly record struct Reading(string Value, string Unit, Color Accent, Color Text);
+    private readonly record struct Reading(string Value, string Unit, Color Accent, Color Text,
+        string Minor = "", string MinorUnit = "")
+    {
+        public override string ToString() => Minor.Length > 0 ? $"{Value}{Unit} {Minor}{MinorUnit}"
+            : Unit.Length > 0 ? $"{Value} {Unit}" : Value;
+    }
 
     private static readonly Color White = Color.FromArgb(247, 249, 252);
     private static readonly Color Muted = Color.FromArgb(184, 193, 205);
+    private static readonly Color SecondaryText = Color.FromArgb(213, 221, 232);
     private static readonly Color Quiet = Color.FromArgb(123, 134, 149);
     private static readonly Color Aqua = Color.FromArgb(100, 225, 218);
     private static readonly Color Lilac = Color.FromArgb(182, 158, 255);
@@ -38,21 +45,21 @@ internal sealed class IslandRenderer : IDisposable
         _cfg = config;
         _layout = layout;
         _history = history;
-        _number = FontAt("Segoe UI Semibold", 16f * layout.TextScale);
-        _numberSmall = FontAt("Segoe UI Semibold", 14f * layout.TextScale);
-        _expandedUnit = FontAt("Segoe UI", 12f * layout.TextScale);
-        _expandedLabel = FontAt("Microsoft YaHei UI", 12f * layout.TextScale);
+        // Segoe UI Bold keeps equal-width digits in GDI+ even at the compact size.
+        _number = FontAt("Segoe UI", 16f * layout.TextScale, FontStyle.Bold);
+        _numberSmall = FontAt("Segoe UI", Math.Max(11f, 14f * layout.TextScale), FontStyle.Bold);
+        float labelSize = Math.Max(11f, 12f * layout.TextScale);
+        _expandedUnit = FontAt("Segoe UI Semibold", labelSize);
+        _expandedLabel = FontAt("Microsoft YaHei UI", labelSize);
         _unit = FontAt("Segoe UI", 12f);
-        _small = FontAt("Segoe UI Semibold", 11f);
-        _label = FontAt("Microsoft YaHei UI", 12f);
-        _caption = FontAt("Microsoft YaHei UI", 13f);
         _safe = Settings.ParseColor(config.ColorSafe, Settings.DefaultColorSafe);
         _warn = Settings.ParseColor(config.ColorWarn, Settings.DefaultColorWarn);
         _crit = Settings.ParseColor(config.ColorCrit, Settings.DefaultColorCrit);
     }
 
     private int Px(float size) => _layout.Px(size);
-    private Font FontAt(string family, float size) => new(family, Math.Max(1, Px(size)), FontStyle.Regular, GraphicsUnit.Pixel);
+    private Font FontAt(string family, float size, FontStyle style = FontStyle.Regular) =>
+        new(family, Math.Max(1, Px(size)), style, GraphicsUnit.Pixel);
 
     public bool Apply(SampleFrame? sample, int page)
     {
@@ -62,10 +69,20 @@ internal sealed class IslandRenderer : IDisposable
         return changed;
     }
 
+    private Reading FormatReading(string key, float? value, Color accent, Color text)
+    {
+        if (key == "DASH.Uptime" && value is float seconds && float.IsFinite(seconds))
+        {
+            var time = MetricUtils.UptimeParts(seconds);
+            return new(time.Major, time.MajorUnit, accent, text, time.Minor, time.MinorUnit);
+        }
+        var (number, unit) = MetricUtils.FormatReading(key, value, _cfg, _sample?.Power.Estimated == true);
+        return new(number, unit, accent, text);
+    }
+
     private bool UpdateReading(string key)
     {
         float? value = _sample?.Values.GetValueOrDefault(key);
-        var (number, unit) = MetricUtils.FormatReading(key, value, _cfg, _sample?.Power.Estimated == true);
         int state = value.HasValue && key != "DASH.Uptime" ? MetricUtils.GetState(key, value.Value, _cfg) : 0;
         Color accent = state switch
         {
@@ -85,7 +102,7 @@ internal sealed class IslandRenderer : IDisposable
                 _ => _safe
             }
         };
-        var item = new Reading(number, unit, accent, state != 0 ? accent : value.HasValue ? White : Quiet);
+        var item = FormatReading(key, value, accent, state != 0 ? accent : value.HasValue ? White : Quiet);
         if (_readings.TryGetValue(key, out var old) && item == old) return false;
         _readings[key] = item;
         return true;
@@ -95,7 +112,7 @@ internal sealed class IslandRenderer : IDisposable
     {
         if (!_readings.TryGetValue(key, out var reading)) return "";
         string? problem = _sample?.Problem(key);
-        string value = problem ?? $"{reading.Value} {reading.Unit}".TrimEnd();
+        string value = problem ?? reading.ToString();
         if (problem == null && key == "SYS.Power" && _sample != null)
         {
             value += "\n" + _sample.Power.Description;
@@ -216,13 +233,14 @@ internal sealed class IslandRenderer : IDisposable
             int glyph = _layout.TextPx(13);
             int top = box.Top + (box.Height - _layout.TextPx(40)) / 2;
             int firstLine = _layout.TextPx(18);
-            int space = Math.Max(1, box.Width - Px(10) - glyph - Px(4));
-            int labelWidth = Math.Min(space, Measure(g, cell.Label, _expandedLabel) + Px(1));
-            int x = box.Left + (box.Width - labelWidth - glyph - Px(4)) / 2;
+            int space = box.Width - Px(6) - glyph;
+            int labelWidth = Math.Min(space - Px(2), Measure(g, cell.Label, _expandedLabel) + Px(1));
+            int gap = Math.Min(Px(4), space - labelWidth);
+            int x = box.Left + (box.Width - labelWidth - glyph - gap) / 2;
             var icon = new Rectangle(x, top + (firstLine - glyph) / 2, glyph, glyph);
             IslandIcons.DrawMetricIcon(g, cell.Key, icon, reading.Accent);
-            TextAt(g, cell.Label, _expandedLabel, Muted,
-                new Rectangle(icon.Right + Px(4), top, labelWidth, firstLine));
+            TextAt(g, cell.Label, _expandedLabel, SecondaryText,
+                new Rectangle(icon.Right + gap, top, labelWidth, firstLine));
             DrawValue(g, new Rectangle(box.Left + Px(3), top + firstLine, box.Width - Px(6), _layout.TextPx(22)),
                 reading);
             g.DrawLine(separator, box.Right, box.Top + Px(11), box.Right, box.Bottom - Px(11));
@@ -256,24 +274,52 @@ internal sealed class IslandRenderer : IDisposable
             DrawDetail(g, selected, item, detail);
     }
 
-    private void DrawValue(Graphics g, Rectangle area, Reading reading)
+    // The island and trend view share typography and spacing. Only alignment differs.
+    private void DrawValue(Graphics g, Rectangle area, Reading reading, bool centered = true)
     {
         var digits = _number;
-        int gap = reading.Unit.Length == 0 ? 0 : _layout.TextPx(3);
-        int unitWidth = reading.Unit.Length == 0 ? 0 : Measure(g, reading.Unit, _expandedUnit) + Px(1);
+        var unit = _expandedUnit;
+        bool time = reading.Minor.Length > 0;
+        int gap = Math.Max(Px(3), _layout.TextPx(3));
+        if (time) gap = Px(1);
+        if (reading.Unit.Length == 0) gap = 0;
+        int unitWidth = reading.Unit.Length == 0 ? 0 : Measure(g, reading.Unit, unit) + Px(1);
+        int minorUnitWidth = time ? Measure(g, reading.MinorUnit, unit) + Px(1) : 0;
+        int fixedWidth = gap + unitWidth + (time ? Px(4) + gap + minorUnitWidth : 0);
         int valueWidth = Measure(g, reading.Value, digits);
-        if (valueWidth + unitWidth + gap > area.Width)
+        int minorWidth = time ? Measure(g, reading.Minor, digits) : 0;
+        // Use the spare gap before shrinking a long reading such as a fan speed.
+        int overflow = valueWidth + minorWidth + fixedWidth - area.Width;
+        if (overflow > 0 && !time && gap > Px(1))
+        {
+            int saved = Math.Min(overflow, gap - Px(1));
+            gap -= saved;
+            fixedWidth -= saved;
+        }
+        if (valueWidth + minorWidth + fixedWidth > area.Width)
         {
             digits = _numberSmall;
             valueWidth = Measure(g, reading.Value, digits);
+            if (time) minorWidth = Measure(g, reading.Minor, digits);
         }
-        var total = valueWidth + gap + unitWidth;
-        int x = area.Left + Math.Max(0, (area.Width - total) / 2);
-        TextAt(g, reading.Value, digits, reading.Text,
-            new Rectangle(x, area.Y, Math.Min(area.Width - gap - unitWidth, valueWidth + 1), area.Height));
-        if (unitWidth > 0)
-            TextAt(g, reading.Unit, _expandedUnit, Muted, new Rectangle(x + valueWidth + gap,
-                area.Y + _layout.TextPx(1.5f), unitWidth, area.Height));
+        int available = Math.Max(0, area.Width - fixedWidth - minorWidth);
+        int x = area.Left + (centered ? Math.Max(0, (available - valueWidth) / 2) : 0);
+        int offset = (int)Math.Round((digits.Size - unit.Size) * 0.4f);
+        DrawPart(reading.Value, Math.Min(available, valueWidth), reading.Unit, unitWidth);
+        if (time)
+        {
+            x += Px(4);
+            DrawPart(reading.Minor, minorWidth, reading.MinorUnit, minorUnitWidth);
+        }
+
+        void DrawPart(string number, int width, string suffix, int suffixWidth)
+        {
+            TextAt(g, number, digits, reading.Text, new Rectangle(x, area.Y, width + 1, area.Height));
+            x += width + gap;
+            if (suffixWidth == 0) return;
+            TextAt(g, suffix, unit, SecondaryText, new Rectangle(x, area.Y + offset, suffixWidth, area.Height));
+            x += suffixWidth;
+        }
     }
 
     private void DrawDetail(Graphics g, string key, Reading reading, float progress)
@@ -282,11 +328,15 @@ internal sealed class IslandRenderer : IDisposable
         int height = (int)Math.Round((_layout.DetailHeight - Px(6)) * progress);
         if (height < 3) return;
         var capsule = new Rectangle(bar.Left, bar.Bottom + Px(6), bar.Width, height);
-        using var shape = Rounded(capsule, height / 2, height / 2);
+        int radius = Math.Min(height / 2, Px(47));
+        using var shape = Rounded(capsule, radius, radius);
         using (var fill = new SolidBrush(Color.FromArgb(250, 16, 19, 25))) g.FillPath(fill, shape);
         using (var edge = new Pen(Color.FromArgb(65, 145, 160, 185))) g.DrawPath(edge, shape);
         if (progress < 0.25f) return;
-        var area = Rectangle.FromLTRB(bar.Left + Px(38), capsule.Top + Px(3), bar.Right - Px(38), bar.Bottom + _layout.DetailHeight - Px(12));
+        int rowHeight = _layout.DetailRowHeight;
+        int left = bar.Left + Px(43);
+        int right = bar.Right - Px(44);
+        int top = capsule.Top + Px(11);
         var state = g.Save();
         g.SetClip(shape, CombineMode.Intersect);
         using var separator = new Pen(Color.FromArgb(34, Color.White));
@@ -294,32 +344,39 @@ internal sealed class IslandRenderer : IDisposable
         string? reason = _sample?.Problem(key);
         if (reason != null || !_history.TryGetValue(key, out var history) || history.Summary() is not { } sum)
         {
-            TextAt(g, caption, _caption, White, new Rectangle(area.Left, area.Top + Px(8), area.Width, Px(26)));
-            TextAt(g, reason ?? "正在采集数据", _label, Muted, new Rectangle(area.Left, area.Top + Px(36), area.Width, Px(29)));
+            TextAt(g, caption, _expandedLabel, White, new Rectangle(left, top, right - left, rowHeight));
+            TextAt(g, reason ?? "正在采集数据", _expandedLabel, SecondaryText,
+                new Rectangle(left, top + rowHeight, right - left, rowHeight));
             g.Restore(state);
             return;
         }
 
-        int left = area.Left + Px(5);
-        int labelWidth = Math.Min(Px(180), area.Width / 2);
-        TextAt(g, caption, _caption, White, new Rectangle(left, area.Top + Px(8), labelWidth, Px(23)));
-        TextAt(g, "平均  " + Display(sum.Average), _label, Muted, new Rectangle(left, area.Top + Px(31), labelWidth, Px(21)));
-        TextAt(g, "峰值  " + Display(sum.Max), _label, Muted, new Rectangle(left, area.Top + Px(52), labelWidth, Px(21)));
-        var chart = Rectangle.FromLTRB(left + labelWidth, area.Top + Px(15), area.Right - Px(6), area.Bottom - Px(18));
+        int axisWidth = _layout.TextPx(42);
+        int labelWidth = _layout.StackDetail ? right - left :
+            Math.Min(Math.Max(Px(180), _layout.TextPx(128)), right - left - 2 * axisWidth);
+        int titleWidth = Measure(g, "平均", _expandedLabel) + Px(8);
+        TextAt(g, caption, _expandedLabel, White, new Rectangle(left, top, labelWidth, rowHeight));
+        DrawStat("平均", sum.Average, top + rowHeight);
+        DrawStat("峰值", sum.Max, top + 2 * rowHeight);
+        int chartLeft = _layout.StackDetail ? left : left + labelWidth;
+        int chartTop = _layout.StackDetail ? top + 3 * rowHeight + Px(4) : top + Px(7);
+        int chartBottom = bar.Bottom + _layout.DetailHeight - Px(8) - rowHeight;
+        var chart = Rectangle.FromLTRB(chartLeft, chartTop, right, chartBottom);
         g.DrawLine(separator, chart.Left, chart.Bottom, chart.Right, chart.Bottom);
         DrawGraph(g, key, history, chart, sum.Min, sum.Max, reading.Accent);
-        var label = new Rectangle(chart.Left, chart.Bottom + Px(2), chart.Width, Px(17));
+        var label = new Rectangle(chart.Left, chart.Bottom, axisWidth, rowHeight);
         int seconds = Math.Clamp((int)Math.Ceiling((history[history.Count - 1].Time - history[0].Time) / 1000d), 1, 60);
-        TextAt(g, $"−{seconds}s", _small, Muted, label);
-        label.X = label.Right - Px(35);
-        label.Width = Px(35);
-        TextAt(g, "现在", _label, Muted, label, true);
+        DrawValue(g, label, new Reading($"−{seconds}", "s", reading.Accent, SecondaryText), centered: false);
+        label.X = chart.Right - label.Width;
+        TextAt(g, "现在", _expandedLabel, SecondaryText, label, true);
         g.Restore(state);
 
-        string Display(float v)
+        void DrawStat(string title, float value, int y)
         {
-            var parts = MetricUtils.FormatReading(key, v, _cfg, _sample?.Power.Estimated == true);
-            return (parts.Value + " " + parts.Unit).TrimEnd();
+            var row = new Rectangle(left, y, titleWidth, rowHeight);
+            TextAt(g, title, _expandedLabel, SecondaryText, row);
+            var valueBox = new Rectangle(row.Right, y, labelWidth - row.Width - Px(4), rowHeight);
+            DrawValue(g, valueBox, FormatReading(key, value, reading.Accent, White), centered: false);
         }
     }
 
@@ -328,7 +385,8 @@ internal sealed class IslandRenderer : IDisposable
         if (rect.Width < 2 || rect.Height < 2) return;
         bool percentage = MetricUtils.GetType(key) is MetricType.Memory or MetricType.Percent;
         float low = percentage ? 0 : Math.Min(min, Math.Max(0, min - (max - min) * 0.1f));
-        float high = percentage ? 100 : Math.Max(low + 1, max + (max - min) * 0.1f);
+        // Clamp the range itself. On a flat byte counter, low + 1 can round back to low.
+        float range = percentage ? 100 : Math.Max(1, max + (max - min) * 0.1f - low);
         long end = history[history.Count - 1].Time;
         float duration = Math.Max(1000, end - history[0].Time);
         using var line = new Pen(accent, Math.Max(1.4f, _layout.Scale * 1.6f)) { LineJoin = LineJoin.Round };
@@ -347,7 +405,7 @@ internal sealed class IslandRenderer : IDisposable
             }
             previous = point.Time;
             float x = rect.Right - (end - point.Time) / duration * rect.Width;
-            float y = rect.Bottom - Math.Clamp((point.Value - low) / (high - low), 0, 1) * rect.Height;
+            float y = rect.Bottom - Math.Clamp((point.Value - low) / range, 0, 1) * rect.Height;
             var pos = new PointF(x, y);
             if (last is PointF p) path.AddLine(p, pos);
             firstX ??= x;
@@ -377,8 +435,13 @@ internal sealed class IslandRenderer : IDisposable
     private void TextAt(Graphics g, string text, Font font, Color color, Rectangle area, bool centered = false)
     {
         if (area.Width <= 0 || area.Height <= 0) return;
-        using var brush = new SolidBrush(color);
         _format.Alignment = centered ? StringAlignment.Center : StringAlignment.Near;
+        if (font.Size <= 16)
+        {
+            _textMask.Draw(g, text, font, color, area, _format);
+            return;
+        }
+        using var brush = new SolidBrush(color);
         g.DrawString(text, font, brush, area, _format);
     }
 
@@ -415,9 +478,7 @@ internal sealed class IslandRenderer : IDisposable
         _expandedUnit.Dispose();
         _expandedLabel.Dispose();
         _unit.Dispose();
-        _small.Dispose();
-        _label.Dispose();
-        _caption.Dispose();
+        _textMask.Dispose();
         _format.Dispose();
     }
 }

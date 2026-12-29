@@ -17,7 +17,10 @@ internal sealed class IslandLayout
     public bool SingleRow { get; }
     public int Width { get; }
     public int Height => BarHeight + Px(12);
-    public int DetailHeight => Px(100);
+    public int DetailRowHeight => Math.Max(Px(22), TextPx(22));
+    // Keep both sides at the selected font size. On a narrow bar the chart goes below the values.
+    public bool StackDetail => Bar.Width < Px(76) + TextPx(212);
+    public int DetailHeight => Px(34) + 3 * DetailRowHeight + (StackDetail ? Px(52) + DetailRowHeight : 0);
     public int BarTop => Px(5);
     public int BarHeight => Px(BarSize(SingleRow, TextScale));
     public int Margin => Px(7);
