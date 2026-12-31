@@ -3,7 +3,7 @@ using LiteMonitor.src.Core;
 namespace LiteMonitor.src.UI;
 
 internal enum IslandAction { None, Body, Metric, Refresh, Pin, Settings, Collapse, NextPage, Detail }
-internal readonly record struct IslandHit(IslandAction Action, string? Key = null);
+internal readonly record struct IslandHit(IslandAction Action, string? Key = null, int? ChartX = null);
 internal readonly record struct MetricCell(string Key, string Label, Rectangle Bounds);
 
 /// <summary>
@@ -18,9 +18,24 @@ internal sealed class IslandLayout
     public int Width { get; }
     public int Height => BarHeight + Px(12);
     public int DetailRowHeight => Math.Max(Px(22), TextPx(22));
-    // Keep both sides at the selected font size. On a narrow bar the chart goes below the values.
-    public bool StackDetail => Bar.Width < Px(76) + TextPx(212);
+    private int DetailWidth => Bar.Width - Px(43) - Px(44);
+    private int MinChartWidth => Math.Max(Px(104), TextPx(120));
+    // The time and reading must fit on the axis, even with a single metric.
+    public bool StackDetail => DetailWidth < TextPx(120) + MinChartWidth;
     public int DetailHeight => Px(34) + 3 * DetailRowHeight + (StackDetail ? Px(52) + DetailRowHeight : 0);
+    public Rectangle DetailLabels => new(Bar.Left + Px(43), Bar.Bottom + Px(6) + Px(11),
+        StackDetail ? DetailWidth : Math.Min(Math.Max(Px(180), TextPx(128)), DetailWidth - MinChartWidth),
+        3 * DetailRowHeight);
+    public Rectangle Chart
+    {
+        get
+        {
+            var labels = DetailLabels;
+            return Rectangle.FromLTRB(StackDetail ? labels.Left : labels.Right,
+                StackDetail ? labels.Bottom + Px(4) : labels.Top + Px(7),
+                Bar.Right - Px(44), Bar.Bottom + DetailHeight - Px(8) - DetailRowHeight);
+        }
+    }
     public int BarTop => Px(5);
     public int BarHeight => Px(BarSize(SingleRow, TextScale));
     public int Margin => Px(7);
@@ -36,7 +51,7 @@ internal sealed class IslandLayout
     private static float BarSize(bool single, float text) =>
         (single ? 34 : 56) + Math.Max(0, text - 1) * (single ? 22 : 42);
 
-    public IslandLayout(Settings cfg, int workWidth, int dpi, int previewHeight = 0)
+    public IslandLayout(Settings cfg, int workWidth, int dpi, int workHeight = int.MaxValue)
     {
         // Even a portrait screen at high zoom must fit one tile and all actions.
         workWidth = Math.Max(1, workWidth);
@@ -44,34 +59,43 @@ internal sealed class IslandLayout
         SingleRow = cfg.FloatBarSingleRow;
         var requested = Math.Clamp(cfg.ExpandedFontSize, Settings.MinExpandedFont, Settings.MaxExpandedFont)
             / (float)Settings.DefaultExpandedFont;
-        if (previewHeight >= 60)
-            Scale = Math.Min(Scale, (previewHeight - 8) / BarSize(SingleRow, requested));
         var items = cfg.MonitorItems.Where(x => x.VisibleInPanel)
             .OrderBy(x => x.SortIndex).DistinctBy(x => x.Key).ToArray();
         if (items.Length == 0)
             items = [new MonitorItemConfig { Key = "CPU.Load" }, new MonitorItemConfig { Key = "MEM.Load" }];
-        int available = workWidth - Px(24);
-        int fixedWidth = 2 * Margin + Px(26) + 4 * Px(31);
-        // Grow only the metric typography and its cells. Reserve the toolbar
-        // before fitting a single large reading on a narrow display.
-        int padding = SingleRow ? 16 : 8;
-        int[] units = items.Select(item => CellWidth(item.Key) - padding).ToArray();
-        if (units.Length > 1 && units.Sum(unit => Px(padding + unit * requested)) > available - fixedWidth)
-            fixedWidth += Px(55);
-        int maxContent = available - fixedWidth;
-        TextScale = Math.Min(requested, (maxContent / Scale - padding) / units.Max());
-        int[] widths = units.Select(unit => Px(padding + unit * TextScale)).ToArray();
-        int pageCount = CountPages(widths, maxContent);
-        // Minimize the longest page at this page count. No nearly empty tail.
-        int lo = widths.Max(), hi = maxContent;
-        while (lo < hi)
+        int[] widths;
+        int pageCount, lo, content;
+        // Resolve width first. Only shrink when the actual (possibly stacked)
+        // detail panel would extend below this display's work area.
+        for (int attempt = 0; ; attempt++)
         {
-            int mid = lo + (hi - lo) / 2;
-            if (CountPages(widths, mid) <= pageCount) hi = mid;
-            else lo = mid + 1;
+            int available = workWidth - Px(24);
+            int fixedWidth = 2 * Margin + Px(26) + 4 * Px(31);
+            // Grow only the metric typography and its cells. Reserve the toolbar
+            // before fitting a single large reading on a narrow display.
+            int padding = SingleRow ? 16 : 8;
+            int[] units = items.Select(item => CellWidth(item.Key) - padding).ToArray();
+            if (units.Length > 1 && units.Sum(unit => Px(padding + unit * requested)) > available - fixedWidth)
+                fixedWidth += Px(55);
+            int maxContent = available - fixedWidth;
+            TextScale = Math.Min(requested, (maxContent / Scale - padding) / units.Max());
+            widths = units.Select(unit => Px(padding + unit * TextScale)).ToArray();
+            pageCount = CountPages(widths, maxContent);
+            // Minimize the longest page at this page count. No nearly empty tail.
+            lo = widths.Max();
+            int hi = maxContent;
+            while (lo < hi)
+            {
+                int mid = lo + (hi - lo) / 2;
+                if (CountPages(widths, mid) <= pageCount) hi = mid;
+                else lo = mid + 1;
+            }
+            content = Math.Max(lo, Px(132));
+            Width = Math.Min(workWidth, fixedWidth + content);
+            int fullHeight = Height + DetailHeight;
+            if (fullHeight <= workHeight || attempt >= 4) break;
+            Scale *= Math.Max(1, workHeight - 6) / (float)fullHeight;
         }
-        int content = Math.Max(lo, Px(132));
-        Width = Math.Min(workWidth, fixedWidth + content);
         int gripWidth = Math.Min(Bar.Width, Px(cfg.HideAtEdge ? 92 : 112));
         Grip = new Rectangle((Width - gripWidth) / 2, cfg.HideAtEdge ? 0 : BarTop,
             gripWidth, Math.Max(2, Px(cfg.HideAtEdge ? 3 : 6)));

@@ -4,18 +4,76 @@ namespace LiteMonitor;
 
 internal static class SettingsHelper
 {
-    private static readonly PortableJson<Settings> Storage = new(Path.Combine(AppContext.BaseDirectory, "settings.json"));
+    private static readonly PortableJson<Settings> Storage = new(AppFiles.Data("settings.json"), protectExternalChanges: true);
+
+    public static string? LastError => Storage.LastError;
 
     public static Settings Load()
     {
-        var settings = Storage.Load() ?? new Settings();
-        settings.Normalize();
+        var settings = Storage.Load(out var state) ?? new Settings();
+        Diagnostics.Storage("settings.json", state, Storage.LastError);
+        if (settings.Normalize())
+            Diagnostics.Report("修复配置", new InvalidDataException("部分阈值或峰值无效，已按默认范围修复。"), notify: true);
         return settings;
     }
 
-    public static bool Save(this Settings settings) => Storage.Save(settings);
+    private static readonly object Gate = new();
+    private static Settings? _queued, _retry;
+    private static Task<bool>? _writer;
+    private static readonly System.Threading.Timer RetryTimer = new(_ => Retry());
 
-    public static void Normalize(this Settings s)
+    // Capture on the UI thread. All disk operations for a given settings path
+    // are serialized, and only the latest draft needs to survive a burst.
+    public static Task<bool> SaveAsync(this Settings settings)
+    {
+        var snapshot = settings.DeepClone();
+        lock (Gate)
+        {
+            _queued = snapshot;
+            _retry = null;
+            RetryTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            return _writer ??= Task.Run(Drain);
+        }
+    }
+
+    private static bool Drain()
+    {
+        while (true)
+        {
+            Settings snapshot;
+            lock (Gate)
+            {
+                snapshot = _queued!;
+                _queued = null;
+            }
+            bool saved = Storage.Save(snapshot);
+            if (!saved) Diagnostics.SaveFailed("settings.json", Storage.LastError, Storage.LastSaved);
+            lock (Gate)
+            {
+                if (_queued != null) continue;
+                if (!saved)
+                {
+                    _retry = snapshot;
+                    RetryTimer.Change(60_000, Timeout.Infinite);
+                }
+                _writer = null;
+                return saved;
+            }
+        }
+    }
+
+    public static Task<bool> Retry()
+    {
+        lock (Gate)
+        {
+            if (_retry == null) return _writer ?? Task.FromResult(true);
+            _queued = _retry;
+            _retry = null;
+            return _writer ??= Task.Run(Drain);
+        }
+    }
+
+    public static bool Normalize(this Settings s)
     {
         if (s.FloatBarAutoHide == false) s.FloatBarPinned = true;
         s.FloatBarAutoHide = null;
@@ -43,15 +101,20 @@ internal static class SettingsHelper
         s.PreferredDisk ??= "";
         s.LastAutoDisk ??= "";
         s.LastAutoNetwork ??= "";
+        bool repaired = s.Thresholds == null || s.Thresholds.Normalize();
         s.Thresholds ??= new();
-        var defaults = new ThresholdsSet();
-        s.Thresholds.Load ??= defaults.Load;
-        s.Thresholds.Temp ??= defaults.Temp;
-        s.Thresholds.DiskIOMB ??= defaults.DiskIOMB;
-        s.Thresholds.NetUpMB ??= defaults.NetUpMB;
-        s.Thresholds.NetDownMB ??= defaults.NetDownMB;
-        s.Thresholds.DataUpMB ??= defaults.DataUpMB;
-        s.Thresholds.DataDownMB ??= defaults.DataDownMB;
+        s.PeakGpuId ??= "";
+        s.RecordedMaxCpuClock = Peak(s.RecordedMaxCpuClock, 12_000, 4200);
+        s.RecordedMaxGpuClock = Peak(s.RecordedMaxGpuClock, 12_000, 1800);
+        s.RecordedMaxCpuPower = Peak(s.RecordedMaxCpuPower, 1500, 65);
+        s.RecordedMaxGpuPower = Peak(s.RecordedMaxGpuPower, 2000, 100);
+
+        float Peak(float value, float maximum, float fallback)
+        {
+            if (value > 0 && value <= maximum) return value;
+            repaired = true;
+            return fallback;
+        }
 
         var valid = new List<MonitorItemConfig>();
         var seen = new HashSet<string>();
@@ -75,5 +138,6 @@ internal static class SettingsHelper
             foreach (var item in valid)
                 item.VisibleInPanel = item.Key is "CPU.Load" or "MEM.Load" or "NET.Down" or "NET.Up";
         s.MonitorItems = valid;
+        return repaired;
     }
 }

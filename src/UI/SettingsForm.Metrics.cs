@@ -1,9 +1,14 @@
 using LiteMonitor.src.Core;
+using LiteMonitor.src.SystemServices;
 
 namespace LiteMonitor.src.UI;
 
 public sealed partial class SettingsForm
 {
+    private readonly Button _peakButton = ButtonFor("重置参考峰值", 156);
+    private bool _resetPeaks;
+    private readonly Dictionary<string, long> _availableAt = new();
+    private long _surveyStart;
     private readonly MetricGrid _grid = new();
     private readonly Label _count = new();
     private readonly Button _available = ButtonFor("只选可用", 100);
@@ -48,7 +53,7 @@ public sealed partial class SettingsForm
         all.Click += (_, _) => SetVisibility(_ => true);
         clear.Click += (_, _) => SetVisibility(_ => false);
         _available.Enabled = false;
-        _available.Click += (_, _) => SetVisibility(k => _frame?.Values.GetValueOrDefault(k) is float);
+        _available.Click += (_, _) => SetVisibility(RecentlyAvailable);
         reset.Click += (_, _) =>
         {
             var defaults = new Settings();
@@ -59,7 +64,7 @@ public sealed partial class SettingsForm
         {
             Dock = DockStyle.Bottom, Height = 43, Padding = new Padding(18, 0, 0, 0), ForeColor = Secondary,
             TextAlign = ContentAlignment.MiddleLeft,
-            Text = "Ctrl + ↑ / ↓ 调整顺序。超出屏宽时，点胶囊页码或滚动鼠标翻页。"
+            Text = "Ctrl + ↑ / ↓ 调序。「只选可用」参考最近数秒，初次检测时需稍等。"
         };
         hint.Controls.Add(_count);
         _grid.Dock = DockStyle.Fill;
@@ -181,17 +186,44 @@ public sealed partial class SettingsForm
         return items;
     }
 
+    private bool RecentlyAvailable(string key) => _frame != null && _availableAt.TryGetValue(key, out long timestamp)
+        && _frame.Timestamp - timestamp <= Math.Max(6000, 3 * _frame.Plan.Config.RefreshMs);
+
+    private void ObserveAvailability(SampleFrame frame)
+    {
+        if (_frame == null || _frame.Plan != frame.Plan || _frame.Revision != frame.Revision || !_frame.Sensors.Ready)
+        {
+            _surveyStart = frame.Timestamp;
+            _availableAt.Clear();
+        }
+        else
+        {
+            foreach (string key in frame.Plan.Keys)
+            {
+                if (key.StartsWith("GPU.", StringComparison.Ordinal) && _frame.Sensors.GpuIdentity != frame.Sensors.GpuIdentity ||
+                    key.StartsWith("DISK.", StringComparison.Ordinal) && _frame.Sensors.DiskIdentity != frame.Sensors.DiskIdentity ||
+                    key.StartsWith("NET.", StringComparison.Ordinal) && _frame.NetworkId != frame.NetworkId ||
+                    key == "SYS.Power" && _frame.Sensors.DiscreteIdentity != frame.Sensors.DiscreteIdentity)
+                    _availableAt.Remove(key);
+            }
+        }
+        foreach (var (key, value) in frame.Values)
+            if (value.HasValue) _availableAt[key] = frame.Timestamp - frame.AgeMs(key);
+    }
+
     private void RefreshMetricRows()
     {
         if (_frame == null) return;
-        _available.Enabled = _frame.Sensors.Ready;
+        _available.Enabled = _frame.Sensors is { Ready: true, Error: null } &&
+            _frame.Timestamp - _surveyStart >= 1000 && RecentlyAvailable("CPU.Load") && RecentlyAvailable("MEM.Percent");
         foreach (DataGridViewRow row in _grid.Rows)
         {
             string key = ((MonitorItemConfig)row.Tag!).Key;
             var value = _frame.Values.GetValueOrDefault(key);
-            var (number, unit) = MetricUtils.FormatReading(key, value, _cfg, _frame.Power.Estimated);
+            var (number, unit) = MetricUtils.FormatReading(key, value, _cfg, _frame.Power.Estimated, _frame.TotalGb(key));
             string? issue = _frame.Problem(key);
-            string status = issue ?? Source(key);
+            string status = issue ?? _frame.Source(key);
+            if (issue == null && _frame.AgeMs(key) is >= 1000 and var age) status += $" · {age / 1000} 秒前";
             var cell = row.Cells[2];
             string text = (number + " " + unit).TrimEnd();
             if (!Equals(text, cell.Value)) cell.Value = text;
@@ -202,25 +234,6 @@ public sealed partial class SettingsForm
                 state.Style.ForeColor = issue == null ? Secondary : Color.FromArgb(162, 82, 14);
             }
         }
-
-        string Source(string key) => key switch
-        {
-            "CPU.Load" => "Windows · 处理器非空闲时间占比",
-            "CPU.Clock" or "DASH.Uptime" or "MEM.Load" or "MEM.Percent" => "Windows",
-            "SYS.Power" => _frame.Power.Description,
-            "CPU.Power" when _frame.NativePackage => "Windows · CPU 封装能耗计",
-            "CPU.Temp" or "CPU.Power" => "CPU 传感器",
-            "MOBO.Temp" => "主板传感器",
-            "DISK.Temp" => _frame.Sensors.Disk,
-            "DISK.Read" or "DISK.Write" or "DISK.Activity" when _cfg.PreferredDisk.Length == 0 && _cfg.UseWinPerCounters
-                => "Windows · 所有磁盘",
-            "FAN.1" or "FAN.2" => "固件 / 硬件传感器",
-            _ when key.StartsWith("GPU.", StringComparison.Ordinal) => _frame.Sensors.Gpu,
-            _ when key.StartsWith("DISK.", StringComparison.Ordinal) => _frame.Sensors.Disk,
-            _ when key.StartsWith("NET.", StringComparison.Ordinal) || key.StartsWith("DATA.", StringComparison.Ordinal) => Dash(_frame.Network),
-            _ when key.StartsWith("BAT.", StringComparison.Ordinal) => "系统电池",
-            _ => "硬件传感器"
-        };
     }
 
     private void BuildThresholds(Panel page)
@@ -255,15 +268,22 @@ public sealed partial class SettingsForm
         {
             int y = 174 + i * 37;
             LabelAt(page, Ranges[i].Title, 24, y, 286);
-            var warning = _warn[i] = Number(0, 1_000_000, 1);
-            var critical = _crit[i] = Number(0, 1_000_000, 1);
+            int maximum = i switch { 0 => 100, 1 => 200, _ => 1_000_000 };
+            var warning = _warn[i] = Number(0, maximum, 1);
+            var critical = _crit[i] = Number(0, maximum, 1);
             warning.DecimalPlaces = critical.DecimalPlaces = 1;
             warning.AccessibleName = Ranges[i].Title + "警告阈值";
             critical.AccessibleName = Ranges[i].Title + "严重阈值";
             Place(page, warning, 366, y, 135);
             Place(page, critical, 552, y, 135);
         }
-        LabelAt(page, "电量低于或等于 60% 时警告，20% 时严重。CPU、GPU 频率与功耗按记录峰值的 80% 和 90% 判断。", 24, 438, 700, 55);
+        LabelAt(page, "电量 ≤ 60% 提醒，≤ 20% 警告。频率和功耗按峰值的 80% 和 90% 标示强度，颜色不代表故障。", 24, 431, 504, 62);
+        _peakButton.Click += (_, _) =>
+        {
+            _resetPeaks = !_resetPeaks;
+            _peakButton.Text = _resetPeaks ? "应用后重置 · 撤销" : "重置参考峰值";
+        };
+        Place(page, _peakButton, 562, 446);
     }
 
     private void LoadColors(Settings source)

@@ -28,11 +28,11 @@ public sealed class FloatBarForm : Form
     private IslandLayout _layout = null!;
     private SettingsForm? _settings;
     private Screen _screen;
-    private SampleFrame? _sample, _pending;
-    private (string Name, string Selection)? _gpuSource, _diskSource;
-    private string? _networkSource;
-    private PowerSource _powerSource;
-    private int _posted;
+    private SampleFrame? _sample;
+    private readonly Queue<SampleFrame> _pending = new();
+    private readonly Dictionary<string, ReadingIdentity> _sources = new();
+    private bool _posted;
+    private long _nextTooltip;
     private bool _started, _disposed, _inLayout, _suppressOpen, _hiddenByFullscreen, _watchingGap;
     private long _keepOpenUntil;
     private int _page;
@@ -104,11 +104,13 @@ public sealed class FloatBarForm : Form
         _fontSave.Tick += (_, _) =>
         {
             _fontSave.Stop();
-            _cfg.Save();
+            _ = _cfg.SaveAsync();
         };
         if (_useShell)
         {
             SetupTray();
+            Diagnostics.Warning += Warn;
+            Shown += (_, _) => { if (Diagnostics.TakeWarning() is { } message) Warn(message); };
             _fullscreen.Enabled = cfg.HideInFullscreen;
             SystemEvents.DisplaySettingsChanged += DisplayChanged;
             SystemEvents.PowerModeChanged += PowerChanged;
@@ -177,6 +179,9 @@ public sealed class FloatBarForm : Form
         catch (InvalidOperationException) { }
     }
 
+    private void Warn(string message) => PostToUi(() =>
+        _tray.ShowBalloonTip(6000, "LiteMonitor", message, ToolTipIcon.Warning));
+
     private void Reflow(string? focus = null)
     {
         if (_disposed || _inLayout) return;
@@ -184,7 +189,8 @@ public sealed class FloatBarForm : Form
         try
         {
             _renderer?.Dispose();
-            _layout = new IslandLayout(_cfg, _screen.WorkingArea.Width, DeviceDpi);
+            if (_hover.ChartX.HasValue) ClearHover();
+            _layout = new IslandLayout(_cfg, _screen.WorkingArea.Width, DeviceDpi, _screen.WorkingArea.Height);
             _renderer = new IslandRenderer(_cfg, _layout, _history);
             _page = Math.Clamp(_page, 0, _layout.Pages.Length - 1);
             if (focus != null)
@@ -223,77 +229,77 @@ public sealed class FloatBarForm : Form
         else ArmCollapse();
     }
 
-    // Coalesce pending notifications instead of building a UI queue while the
-    // desktop is locked or a modal dialog is open.
+    // A single UI notification may cover many observations. Retain a bounded
+    // minute for trends and peaks, and paint only the newest complete frame.
     private void PostSample(SampleFrame sample)
     {
         if (_disposed || !IsHandleCreated) return;
-        Interlocked.Exchange(ref _pending, sample);
-        if (Interlocked.Exchange(ref _posted, 1) != 0) return;
+        lock (_pending)
+        {
+            if (_pending.Count >= 640) _pending.Dequeue();
+            _pending.Enqueue(sample);
+            if (_posted) return;
+            _posted = true;
+        }
         try { BeginInvoke(ConsumeSample); }
-        catch (InvalidOperationException) { Volatile.Write(ref _posted, 0); }
+        catch (InvalidOperationException) { lock (_pending) _posted = false; }
     }
 
     private void ConsumeSample()
     {
-        Volatile.Write(ref _posted, 0);
-        var sample = Interlocked.Exchange(ref _pending, null);
-        if (sample == null || _disposed) return;
-        CheckSources(sample);
-        _sample = sample;
-        foreach (var pair in sample.Values)
+        if (_disposed) return;
+        SampleFrame? sample = null;
+        while (true)
         {
-            if (!_history.TryGetValue(pair.Key, out var history)) _history[pair.Key] = history = new();
-            history.Push(sample.Timestamp, pair.Value);
-            if (pair.Value.HasValue) _cfg.UpdateMaxRecord(pair.Key, pair.Value.Value);
+            SampleFrame next;
+            lock (_pending)
+            {
+                if (_pending.Count == 0) { _posted = false; break; }
+                next = _pending.Dequeue();
+            }
+            if (!_monitor.IsCurrent(next)) continue;
+            Record(next);
+            sample = next;
         }
+        if (sample == null) return;
+        _sample = sample;
         _settings?.UpdateReadings(sample);
         if (_hiddenByFullscreen) return;
         if (_suppressOpen && !Inside()) _suppressOpen = false;
         if (!Expanded) ArmExpand();
-        // Keep history and traffic up to date without repainting a stationary edge grip.
         if (Moving || !Expanded) return;
         bool changed = _renderer.Apply(sample, _page);
+        if (_hover.Key is { } key && Environment.TickCount64 >= _nextTooltip)
+        {
+            RefreshTooltip(key);
+            _nextTooltip = Environment.TickCount64 + 500;
+        }
         if (changed || _detailKey != null) Redraw();
+    }
+
+    private void Record(SampleFrame sample)
+    {
+        CheckSources(sample);
+        if (sample.Plan.Gpu && sample.Sensors.Ready) _cfg.BindGpuPeaks(sample.Sensors.GpuIdentity);
+        foreach (var pair in sample.Values)
+        {
+            if (!_history.TryGetValue(pair.Key, out var history)) _history[pair.Key] = history = new();
+            history.Push(sample.Timestamp, pair.Value, sample.Plan.Config.RefreshMs, sample.Counter(pair.Key));
+            if (pair.Value.HasValue) _cfg.UpdateMaxRecord(pair.Key, pair.Value.Value);
+        }
     }
 
     private void CheckSources(SampleFrame sample)
     {
-        if (sample.Power.Source != PowerSource.None && _powerSource != sample.Power.Source)
+        // Keep the last *valid* identity through detection gaps. In particular,
+        // a missing power sample is not a change of the GPU used in the sum.
+        foreach (var (key, value) in sample.Values)
         {
-            _history.Remove("SYS.Power");
-            _powerSource = sample.Power.Source;
+            if (!value.HasValue) continue;
+            var identity = sample.Identity(key);
+            if (_sources.TryGetValue(key, out var before) && identity != before) _history.Remove(key);
+            _sources[key] = identity;
         }
-        if (sample.Sensors.Ready)
-        {
-            if (sample.Plan.Gpu)
-            {
-                var gpu = (sample.Sensors.Gpu, sample.Plan.Config.PreferredGpu);
-                if (_gpuSource != gpu)
-                {
-                    ResetHistory("GPU.");
-                    if (sample.Power.Estimated) _history.Remove("SYS.Power");
-                }
-                _gpuSource = gpu;
-            }
-            if (sample.Plan.DiskIO || sample.Plan.Has("DISK.Temp"))
-            {
-                var disk = (sample.Sensors.Disk, sample.Plan.Config.PreferredDisk);
-                if (_diskSource != disk) ResetHistory("DISK.");
-                _diskSource = disk;
-            }
-        }
-        if (sample.Plan.Network && _networkSource != sample.Network)
-        {
-            ResetHistory("NET.");
-            _networkSource = sample.Network;
-        }
-    }
-
-    private void ResetHistory(string prefix)
-    {
-        foreach (var definition in MetricLabelResolver.Items)
-            if (definition.Key.StartsWith(prefix, StringComparison.Ordinal)) _history.Remove(definition.Key);
     }
 
     private void Draw(Graphics g) =>
@@ -381,6 +387,7 @@ public sealed class FloatBarForm : Form
 
     private void ResetDetail()
     {
+        if (_hover.Action == IslandAction.Detail) ClearHover();
         _details.Set(false, Now, false, 0);
         _detailKey = null;
     }
@@ -461,11 +468,32 @@ public sealed class FloatBarForm : Form
         }
     }
 
+    private void RefreshTooltip(string key)
+    {
+        var text = _renderer.Tooltip(key);
+        if (text != _tip.GetToolTip(this)) _tip.SetToolTip(this, text);
+    }
+
     private void HoverAt(Point point, bool redraw = true)
     {
         var hit = _renderer.Bounds(_opening.Value, _details.Value).Contains(point)
             ? _layout.Hit(point, _page, Expanded, _detailKey != null) : default;
-        if (hit == _hover) return;
+        // Keep the cursor out of click identity: a few pixels of movement
+        // between mouse down and mouse up must still close the detail panel.
+        if (hit.Action == IslandAction.Detail && _renderer.PlotArea.Contains(point))
+            hit = hit with { ChartX = point.X };
+        if (hit == _hover)
+        {
+            if (hit.Key is { } key && Environment.TickCount64 >= _nextTooltip) RefreshTooltip(key);
+            return;
+        }
+        if (hit.ChartX.HasValue && _hover.ChartX.HasValue)
+        {
+            _hover = hit;
+            // Coalesce fast pointer movement into the next compositor frame.
+            if (redraw) _clock.Start();
+            return;
+        }
         _hover = hit;
         string text = hit.Action switch
         {
@@ -478,7 +506,8 @@ public sealed class FloatBarForm : Form
             _ => ""
         };
         _tip.SetToolTip(this, text);
-        Cursor = hit.Action is IslandAction.Body or IslandAction.None ? Cursors.Default : Cursors.Hand;
+        Cursor = hit.ChartX.HasValue ? Cursors.Cross :
+            hit.Action is IslandAction.Body or IslandAction.None ? Cursors.Default : Cursors.Hand;
         if (redraw) Redraw();
     }
 
@@ -598,7 +627,7 @@ public sealed class FloatBarForm : Form
             : area.Right - Left - shape.Right <= _layout.Px(24) ? "top_right" : "custom";
         _cfg.FloatBarAnchorX = center;
         _cfg.FloatBarCustomX = Left;
-        _cfg.Save();
+        _ = _cfg.SaveAsync();
         Reflow();
         _settings?.SyncPosition();
     }
@@ -608,7 +637,7 @@ public sealed class FloatBarForm : Form
         if (Pinned)
         {
             _cfg.FloatBarPinned = false;
-            _cfg.Save();
+            _ = _cfg.SaveAsync();
             _settings?.SyncPosition();
         }
         _suppressOpen = true;
@@ -618,7 +647,7 @@ public sealed class FloatBarForm : Form
     private void TogglePin()
     {
         _cfg.FloatBarPinned = !Pinned;
-        _cfg.Save();
+        _ = _cfg.SaveAsync();
         _settings?.SyncPosition();
         ClearHover();
         if (Pinned) Expand();
@@ -681,7 +710,15 @@ public sealed class FloatBarForm : Form
         _settings.Activate();
     }
 
+    internal bool Enhanced => _monitor.Enhanced;
+    internal void SetReader(SensorBridge? reader) => _monitor.SetReader(reader);
     internal void RefreshHardware() => _monitor.Refresh();
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (e.CloseReason == CloseReason.UserClosing && _settings?.Saving == true) e.Cancel = true;
+    }
 
     private void SetupTray()
     {
@@ -698,7 +735,7 @@ public sealed class FloatBarForm : Form
             _cfg.FloatBarPosition = "top_center";
             _cfg.FloatBarScreen = "";
             _screen = IslandDesktop.ScreenFor(_cfg);
-            _cfg.Save();
+            _ = _cfg.SaveAsync();
             _settings?.SyncPosition();
             Reflow();
             ShowAndExpand();
@@ -717,6 +754,8 @@ public sealed class FloatBarForm : Form
         _menu.Closed += (_, _) => { if (!_disposed) ArmCollapse(); };
     }
 
+    internal void WaitForShutdown() => _monitor.Dispose();
+
     protected override void Dispose(bool disposing)
     {
         if (disposing && !_disposed)
@@ -724,12 +763,14 @@ public sealed class FloatBarForm : Form
             _disposed = true;
             if (_useShell)
             {
+                Diagnostics.Warning -= Warn;
                 SystemEvents.DisplaySettingsChanged -= DisplayChanged;
                 SystemEvents.PowerModeChanged -= PowerChanged;
             }
             _monitor.Sampled -= PostSample;
+            _ = _monitor.StopAsync();
             _clock.Dispose();
-            if (_fontSave.Enabled) _cfg.Save();
+            if (_fontSave.Enabled) _ = _cfg.SaveAsync();
             _fontSave.Dispose();
             _expandDelay.Dispose();
             _collapseDelay.Dispose();
@@ -741,7 +782,7 @@ public sealed class FloatBarForm : Form
             _settings?.Dispose();
             _renderer.Dispose();
             _buffer.Dispose();
-            _monitor.Dispose();
+            lock (_pending) _pending.Clear();
             if (Instance == this) Instance = null;
         }
         base.Dispose(disposing);

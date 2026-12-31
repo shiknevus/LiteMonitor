@@ -55,14 +55,15 @@ internal sealed class SensorMap
             Bind("GPU.VRAM.Load", sensors.Where(s => !Has(s.Name, "controller")), SensorType.Load, "memory");
         }
 
-        if (!SelectedDiscrete)
+        if (CachedGpu != null && !SelectedDiscrete)
         {
             OtherDiscreteGpu = computer.Hardware.FirstOrDefault(h => IsDiscreteGpu(h.HardwareType, h.Name));
             if (OtherDiscreteGpu != null)
                 Bind("SYS.Discrete", OtherDiscreteGpu.Sensors, SensorType.Power, "board", "package", "ppt", "gpu power", "total");
         }
-        var battery = computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Battery);
-        if (battery != null)
+        // For multiple packs use the aggregate Windows percentage only.
+        var batteries = computer.Hardware.Where(h => h.HardwareType == HardwareType.Battery).ToArray();
+        if (batteries is [var battery])
         {
             var sensors = battery.Sensors;
             Bind("BAT.Percent", sensors.Where(s => !Has(s.Name, "wear") && !Has(s.Name, "degradation")),

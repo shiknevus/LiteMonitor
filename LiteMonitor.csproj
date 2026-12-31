@@ -1,24 +1,39 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**;packaging\bin\**;packaging\obj\**</DefaultItemExcludes>
+    <TargetFramework>$(LiteMonitorFramework)</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
-    <AnalysisLevel>8.0-recommended</AnalysisLevel>
+    <AnalysisLevel>10.0-recommended</AnalysisLevel>
     <ImplicitUsings>enable</ImplicitUsings>
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationIcon>resources\assets\app.ico</ApplicationIcon>
-    <ApplicationManifest>app.manifest</ApplicationManifest>
-    <DebugType>none</DebugType>
-    <DebugSymbols>false</DebugSymbols>
+    <DebugType>portable</DebugType>
+    <DebugSymbols>true</DebugSymbols>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.5.1-island</Version>
     <Product>LiteMonitor 胶囊灵动岛</Product>
-    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-    <AssemblyVersion>1.5.1.0</AssemblyVersion>
-    <FileVersion>1.5.1.0</FileVersion>
+    <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
+    <InformationalVersion Condition="'$(LiteMonitorSourceId)' != ''">$(Version)+$(LiteMonitorSourceId)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion Condition="'$(LiteMonitorSourceId)' != ''">false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
+
+  <!-- Resolve the generated path before MSBuild selects the embedded Win32 resource. -->
+  <Target Name="PrepareApplicationManifest" AfterTargets="PrepareForBuild">
+    <PropertyGroup>
+      <ApplicationManifest>$(IntermediateOutputPath)LiteMonitor.manifest</ApplicationManifest>
+    </PropertyGroup>
+    <ItemGroup>
+      <FileWrites Include="$(ApplicationManifest)" />
+    </ItemGroup>
+    <ReadLinesFromFile File="app.manifest">
+      <Output TaskParameter="Lines" ItemName="_ManifestLines" />
+    </ReadLinesFromFile>
+    <WriteLinesToFile File="$(ApplicationManifest)"
+                      Lines="@(_ManifestLines->Replace('@VERSION@', '$(LiteMonitorVersion).0'))"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" Encoding="UTF-8" />
+  </Target>
 
   <ItemGroup>
     <InternalsVisibleTo Include="LiteMonitor.Tests" />

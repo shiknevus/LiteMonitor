@@ -34,8 +34,6 @@ internal static partial class Program
         CheckSmallText();
         var cfg = new Settings();
         cfg.Normalize();
-        Settings.DetectedRamTotalGB = 32;
-        Settings.DetectedGpuVramTotalGB = 8;
         var plan = new SamplingPlan(cfg, true);
         var values = new Dictionary<string, float?>()
         {
@@ -49,7 +47,16 @@ internal static partial class Program
             ["FAN.1"] = 1900, ["FAN.2"] = 2300, ["MOBO.Temp"] = null
         };
         var frame = new SampleFrame(plan, 60000, values, new SensorStatus(true, false, "GPU", "SSD", [], []), "", [], 0, 0,
-            new PowerReading(60.3f, PowerSource.Components));
+            new PowerReading(60.3f, PowerSource.Components))
+        {
+            SampledAt = new DateTimeOffset(new DateTime(2026, 12, 30, 10, 25, 35, DateTimeKind.Local)),
+            Origins = new()
+            {
+                ["MEM.Load"] = new(new(ReadingSource.Windows, TotalGb: 32), 60000),
+                ["GPU.VRAM"] = new(new(ReadingSource.Sensor, TotalGb: 8), 60000)
+            }
+        };
+        CheckTrendCursor(dir, frame);
         var history = new Dictionary<string, MetricHistory>();
         var trace = history["CPU.Load"] = new MetricHistory();
         var power = history["SYS.Power"] = new MetricHistory();
@@ -94,6 +101,7 @@ internal static partial class Program
             }
             Capture($"expanded-{dpi}", layout, renderer, 1, 0);
             Capture($"detail-{dpi}", layout, renderer, 1, 1);
+            Capture($"cursor-{dpi}", layout, renderer, 1, 1, cursorX: layout.Chart.Left + layout.Chart.Width / 3);
             if (dpi == 96 || dpi == 192)
             {
                 Benchmark("grip", _ => (0f, 0f));
@@ -156,6 +164,8 @@ internal static partial class Program
             using var renderer = new IslandRenderer(compact, narrow, history);
             renderer.Apply(frame, 0);
             Capture($"power-narrow-{size}", narrow, renderer, 1, 1, 0, "SYS.Power");
+            Capture($"cursor-narrow-{size}", narrow, renderer, 1, 1, 0, "SYS.Power",
+                narrow.Chart.Left + narrow.Chart.Width / 2);
         }
         cfg.FloatBarSingleRow = false;
         var labelled = new IslandLayout(cfg, 2560, 120);
@@ -179,13 +189,14 @@ internal static partial class Program
         Capture("floating-grip", floating, line, 0, 0);
 
         void Capture(string name, IslandLayout layout, IslandRenderer renderer, float progress, float detail,
-            int page = 0, string key = "CPU.Load")
+            int page = 0, string key = "CPU.Load", int? cursorX = null)
         {
             using var bitmap = new Bitmap(layout.Width, layout.Height + (detail > 0 ? layout.DetailHeight : 0),
                 PixelFormat.Format32bppPArgb);
             using (var graphics = Graphics.FromImage(bitmap))
             {
-                renderer.Draw(graphics, progress, detail, page, default, detail > 0 ? key : null);
+                IslandHit hover = cursorX.HasValue ? new(IslandAction.Detail, ChartX: cursorX) : default;
+                renderer.Draw(graphics, progress, detail, page, hover, detail > 0 ? key : null);
                 if (progress == 1 && detail == 0 && page == 0) CheckReadingFonts(graphics, renderer);
             }
             Check(bitmap.GetPixel(0, 0).A == 0, "Window corner passes through");
@@ -193,6 +204,57 @@ internal static partial class Program
             Check(bitmap.GetPixel(box.Width / 2 + box.Left, box.Height / 2 + box.Top).A >= (progress > 0 ? 230 : 190), "Visible surface");
             bitmap.Save(Path.Combine(dir, name + ".png"), ImageFormat.Png);
         }
+    }
+
+    private static void CheckTrendCursor(string dir, SampleFrame frame)
+    {
+        var cfg = new Settings
+        {
+            ExpandedFontSize = 12,
+            MonitorItems = [new() { Key = "CPU.Load" }, new() { Key = "GPU.Load" },
+                new() { Key = "MEM.Percent" }, new() { Key = "NET.Down" }, new() { Key = "CPU.Temp" }]
+        };
+        var history = new MetricHistory();
+        for (int second = 0; second <= 60; second++)
+        {
+            float load = second switch { 8 => 48, 25 => 88, 40 => 24.5f, 48 => 72, _ => 12 };
+            history.Push(second * 1000, load, 1000);
+        }
+        var layout = new IslandLayout(cfg, 1920, 96);
+        using var renderer = new IslandRenderer(cfg, layout, new() { ["CPU.Load"] = history });
+        renderer.Apply(frame, 0);
+        var chart = layout.Chart;
+        using var bitmap = new Bitmap(layout.Width, layout.Height + layout.DetailHeight, PixelFormat.Format32bppPArgb);
+        void Draw(int? x)
+        {
+            using var g = Graphics.FromImage(bitmap);
+            renderer.Draw(g, 1, 1, 0, new(IslandAction.Detail, ChartX: x), "CPU.Load");
+        }
+        int column = chart.Left + (int)Math.Round(chart.Width * 2d / 3);
+        int level = chart.Bottom - (int)Math.Round(chart.Height * 0.245);
+        int mid = chart.Left + chart.Width / 2;
+        bool HasReadout() => Enumerable.Range(chart.Bottom + 4, layout.DetailRowHeight - 6)
+            .Any(y => Enumerable.Range(mid - 20, 40).Any(x => bitmap.GetPixel(x, y).G > 145));
+        Draw(null);
+        Check(!HasReadout() && renderer.PlotArea.Contains(chart.Right, chart.Bottom),
+            "Idle plot includes the latest point but no hover reading");
+        int background = bitmap.GetPixel(column, chart.Top + 3).G;
+        Draw(column);
+        Check(bitmap.GetPixel(column, chart.Top + 3).G > background + 25 &&
+            bitmap.GetPixel(column, level - 1).G > 190 && HasReadout(),
+            "Marker, highlighted observation and time/value label follow the same sample");
+        bitmap.Save(Path.Combine(dir, "trend-hover.png"), ImageFormat.Png);
+        Draw(chart.Left);
+        Check(bitmap.GetPixel(chart.Left, chart.Top + 3).G > background + 25 &&
+            bitmap.GetPixel(column, chart.Top + 3).G == background, "Moving the cursor clears its previous column");
+        Draw(null);
+        Check(!HasReadout() && bitmap.GetPixel(chart.Left, chart.Top + 3).G == background,
+            "Leaving the graph removes the marker and center label");
+        using var empty = new IslandRenderer(cfg, layout, new());
+        empty.Apply(frame, 0);
+        using var graphics = Graphics.FromImage(bitmap);
+        empty.Draw(graphics, 1, 1, 0, new(IslandAction.Detail, ChartX: mid), "CPU.Load");
+        Check(empty.PlotArea.IsEmpty, "Missing data never exposes a stale graph target");
     }
 
     private static void CheckSmallText()
@@ -231,16 +293,18 @@ internal static partial class Program
         var format = Field<StringFormat>(renderer, "_format");
         var unit = Field<Font>(renderer, "_expandedUnit");
         var label = Field<Font>(renderer, "_expandedLabel");
-        Check(label.Size == unit.Size, "Chinese labels follow the unit size in the bar and trend view");
-        Check(unit.Name == "Segoe UI Semibold" && unit.Size < Field<Font>(renderer, "_number").Size,
-            "Compact semibold units on the island");
+        var mask = Field<IslandTextMask>(renderer, "_textMask");
+        var layout = Field<IslandLayout>(renderer, "_layout");
+        Check(label.Size >= unit.Size && label.Size >= layout.Px(11), "Small units do not shrink Chinese labels");
+        Check(unit.Name == "Segoe UI" && unit.Style == FontStyle.Regular && unit.Size == layout.TextPx(12),
+            "Regular units at three quarters of the primary reading size");
         foreach (var field in new[] { "_number", "_numberSmall" })
         {
             var font = Field<Font>(renderer, field);
-            Check(font.Bold, $"Keep readings bold at {font.Size}px");
-            float Width(char digit) => graphics.MeasureString(digit.ToString(), font, PointF.Empty, format).Width;
-            float zero = Width('0');
-            Check("123456789".All(digit => Math.Abs(Width(digit) - zero) < 0.01f),
+            Check(font.Name == "Segoe UI Semibold" && !font.Bold, $"Use the CCLite face at {font.Size}px");
+            int Width(string value) => mask.MeasureNumber(graphics, value, font, format);
+            Check("123456789".All(digit => Width(new string(digit, 4)) == Width("0000")) &&
+                Width("11.1") == Width("88.8") && Width("11.1") < Width("1111"),
                 $"Digits keep the unit stationary at {font.Size}px ({font.Name})");
         }
     }

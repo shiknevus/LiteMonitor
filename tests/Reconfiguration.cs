@@ -43,6 +43,7 @@ internal static partial class Program
         var normal = Scan("Default metrics", false);
         var all = Scan("Inspect all", true);
         Check(all.Values.Count == 27, "All metrics on settings page");
+        if (all.Sensors.Gpus.Length == 0) Console.WriteLine("SKIP GPU selection: no GPU enumerated.");
         foreach (var gpu in all.Sensors.Gpus)
         {
             config.PreferredGpu = gpu.Value;
@@ -54,12 +55,13 @@ internal static partial class Program
         config.PreferredGpu = "";
         if (all.Sensors.Disks.Length > 0)
         {
-            config.PreferredDisk = all.Sensors.Disks[0];
+            config.PreferredDisk = all.Sensors.Disks[0].Value;
             var selected = Scan("Selected disk", true);
-            Check(selected.Sensors.Disk == config.PreferredDisk, "Selected disk identity");
+            Check(selected.Sensors.DiskId == config.PreferredDisk, "Selected disk identity");
             Console.WriteLine("  " + string.Join(", ", selected.Values.Where(x => x.Key.StartsWith("DISK.")).Select(x => $"{x.Key}={x.Value:F2}")));
             config.PreferredDisk = "";
         }
+        else Console.WriteLine("SKIP physical disk selection: no storage devices enumerated.");
         if (all.Networks.Length >= 1)
         {
             config.PreferredNetwork = all.Networks.FirstOrDefault(n => n != all.Network) ?? all.Networks[0];
@@ -67,6 +69,7 @@ internal static partial class Program
             Check(manual.Network == config.PreferredNetwork, "Selected interface identity");
             config.PreferredNetwork = "";
         }
+        else Console.WriteLine("SKIP adapter selection: offline.");
         var automatic = Scan("Automatic", true);
         var refresh = Scan("Reopen", true, force: true);
         Check(automatic.Sensors.Gpu == all.Sensors.Gpu && automatic.Sensors.Gpu == refresh.Sensors.Gpu, "Automatic GPU restored");

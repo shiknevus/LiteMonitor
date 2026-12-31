@@ -1,10 +1,10 @@
 using System.Buffers;
-using System.Text.Json;
+using LiteMonitor.src.Core;
 using System.Text.Json.Serialization;
 
 namespace LiteMonitor;
 
-public sealed class Settings
+public sealed class Settings : IStoredData
 {
     public bool FloatBarPinned { get; set; }
     // Migration only. The current interface has one pin switch.
@@ -32,10 +32,9 @@ public sealed class Settings
     public string LastAutoDisk { get; set; } = "";
     public string PreferredGpu { get; set; } = "";
     public bool UseWinPerCounters { get; set; } = true;
-    public bool IgnoreSmbTraffic { get; set; } = true;
-
-    public static float DetectedRamTotalGB { get; set; }
-    public static float DetectedGpuVramTotalGB { get; set; }
+    public bool IgnoreSmbTraffic { get; set; }
+    public bool TrackDailyTraffic { get; set; } = true;
+    public string PeakGpuId { get; set; } = "";
 
     public float RecordedMaxCpuPower { get; set; } = 65;
     public float RecordedMaxCpuClock { get; set; } = 4200;
@@ -60,7 +59,38 @@ public sealed class Settings
     }
 
     public static string ToHex(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
-    public Settings DeepClone() => JsonSerializer.Deserialize<Settings>(JsonSerializer.SerializeToUtf8Bytes(this))!;
+    bool IStoredData.IsValid() => float.IsFinite(RecordedMaxCpuPower) && float.IsFinite(RecordedMaxGpuPower)
+        && float.IsFinite(RecordedMaxCpuClock) && float.IsFinite(RecordedMaxGpuClock);
+
+    public Settings DeepClone()
+    {
+        var clone = (Settings)MemberwiseClone();
+        clone.MonitorItems = (MonitorItems ?? []).Where(i => i != null).Select(i => new MonitorItemConfig
+        {
+            Key = i.Key, UserLabel = i.UserLabel, VisibleInPanel = i.VisibleInPanel, SortIndex = i.SortIndex
+        }).ToList();
+        clone.Thresholds = Thresholds?.Copy() ?? new();
+        return clone;
+    }
+
+    public void ResetPeaks()
+    {
+        RecordedMaxCpuPower = 65;
+        RecordedMaxCpuClock = 4200;
+        RecordedMaxGpuPower = 100;
+        RecordedMaxGpuClock = 1800;
+    }
+
+    public void BindGpuPeaks(string id)
+    {
+        if (id.Length == 0 || PeakGpuId == id) return;
+        if (PeakGpuId.Length != 0)
+        {
+            RecordedMaxGpuPower = 100;
+            RecordedMaxGpuClock = 1800;
+        }
+        PeakGpuId = id;
+    }
 
     public void UpdateMaxRecord(string key, float value)
     {
@@ -85,6 +115,37 @@ public sealed class MonitorItemConfig
 
 public sealed class ThresholdsSet
 {
+    internal ThresholdsSet Copy()
+    {
+        var copy = (ThresholdsSet)MemberwiseClone();
+        copy.Normalize();
+        return copy;
+    }
+
+    internal bool Normalize()
+    {
+        bool repaired = false;
+        var defaults = new ThresholdsSet();
+        Load = Fix(Load, defaults.Load, 100);
+        Temp = Fix(Temp, defaults.Temp, 200);
+        DiskIOMB = Fix(DiskIOMB, defaults.DiskIOMB);
+        NetUpMB = Fix(NetUpMB, defaults.NetUpMB);
+        NetDownMB = Fix(NetDownMB, defaults.NetDownMB);
+        DataUpMB = Fix(DataUpMB, defaults.DataUpMB);
+        DataDownMB = Fix(DataDownMB, defaults.DataDownMB);
+
+        return repaired;
+
+        ValueRange Fix(ValueRange? source, ValueRange fallback, double max = 1_000_000)
+        {
+            double warn = source?.Warn ?? double.NaN, crit = source?.Crit ?? double.NaN;
+            if (!double.IsFinite(warn) || warn < 0 || warn > max) warn = fallback.Warn;
+            if (!double.IsFinite(crit) || crit < 0 || crit > max) crit = fallback.Crit;
+            if (source == null || crit < warn || warn != source.Warn || crit != source.Crit) repaired = true;
+            return crit < warn ? fallback : new ValueRange { Warn = warn, Crit = crit };
+        }
+    }
+
     public ValueRange Load { get; set; } = new() { Warn = 60, Crit = 85 };
     public ValueRange Temp { get; set; } = new() { Warn = 50, Crit = 70 };
     public ValueRange DiskIOMB { get; set; } = new() { Warn = 2, Crit = 8 };
@@ -96,6 +157,6 @@ public sealed class ThresholdsSet
 
 public sealed class ValueRange
 {
-    public double Warn { get; set; }
-    public double Crit { get; set; }
+    public double Warn { get; set; } = double.NaN;
+    public double Crit { get; set; } = double.NaN;
 }

@@ -38,6 +38,7 @@ internal static partial class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         Directory.CreateDirectory(dir);
         EdgeInteraction();
+        TooltipAndQueue();
         var config = Example();
         config.CollapseDelayMs = 5000;
         using var island = new FloatBarForm(config, useShell: false, () => Screen.PrimaryScreen!.WorkingArea.Location);
@@ -92,7 +93,7 @@ internal static partial class Program
         Invoke(island, "OnMouseUp", dragOrigin);
         Check(island.Left >= area.Left && island.Top == area.Top && island.Right <= area.Right, "Drag stays in work area");
         Check(config.FloatBarPosition == "top_left" || area.Width - island.Width <= layout.Px(48), "Snap to edge");
-        Check(SettingsHelper.Load().FloatBarPosition == config.FloatBarPosition, "Docking saved to disk");
+        Check(SettingsHelper.Retry().GetAwaiter().GetResult() && SettingsHelper.Load().FloatBarPosition == config.FloatBarPosition, "Docking saved to disk");
         config.FloatBarPosition = "top_center";
         island.ApplySettingsChange();
         Check(island.Left == area.Left + (area.Width - island.Width) / 2, "Reset to center");
@@ -129,13 +130,22 @@ internal static partial class Program
         var monitor = Field<HardwareMonitor>(island, "_monitor");
         monitor.Configure(config, inspectAll: true);
         SampleFrame? Last() => Field<SampleFrame?>(island, "_sample");
-        Pump(20000, () => Last() is { Plan.InspectAll: true, Sensors.Ready: true });
+        Pump(20000, () => Last() is { Plan.InspectAll: true, Sensors.Ready: true } full &&
+            full.Values["CPU.Load"].HasValue && full.Values["NET.Down"].HasValue && full.Values["GPU.Load"].HasValue);
         var frame = Last()!;
         Check(frame is { Sensors.Ready: true, Plan.InspectAll: true }, "Full sensor scan");
         Console.WriteLine($"Live survey {frame.Values.Count(x => x.Value.HasValue)}/{frame.Values.Count}  {frame.Sensors.Error}");
         var history = Field<Dictionary<string, MetricHistory>>(island, "_history");
         Check(history.ContainsKey("GPU.Load") && history.ContainsKey("NET.Down"), "History for live sources");
-        var switched = frame with { Sensors = frame.Sensors with { Gpu = "Test GPU" }, Network = "Test interface" };
+        var switched = frame with
+        {
+            Sensors = frame.Sensors with { Gpu = "Test GPU", GpuId = "gpu:2" }, Network = "Test interface",
+            Origins = new(frame.Origins)
+            {
+                ["GPU.Load"] = new(new(ReadingSource.Sensor, "gpu:2"), frame.CapturedAt),
+                ["NET.Down"] = new(new(ReadingSource.Network, "test:2"), frame.CapturedAt)
+            }
+        };
         Invoke(island, "CheckSources", switched);
         Check(!history.ContainsKey("GPU.Load") && !history.ContainsKey("NET.Down") && history.ContainsKey("CPU.Load"),
             "Switch clears only affected history");
@@ -147,6 +157,9 @@ internal static partial class Program
         };
         settings.Show();
         Pump(300);
+        settings.UpdateReadings(frame with { Timestamp = frame.Timestamp - 1200 });
+        Invoke(settings, "RefreshMetricRows");
+        Check(!Field<Button>(settings, "_available").Enabled, "Unavailable until the hardware survey has warmed up");
         settings.UpdateReadings(frame);
         var pages = Field<Panel[]>(settings, "_pages");
         var grid = Field<DataGridView>(settings, "_grid");
@@ -167,11 +180,27 @@ internal static partial class Program
         Check(grid.Rows[1].Tag == first && grid.CurrentRow?.Index == 1, "Move metric");
         Invoke(settings, "MoveMetric", -1);
         Check(grid.Rows[0].Tag == first, "Restore order");
+        settings.UpdateReadings(frame with
+        {
+            Timestamp = frame.Timestamp + 500, Values = new(frame.Values) { ["GPU.Load"] = null }
+        });
         Field<Button>(settings, "_available").PerformClick();
         var draft = (List<MonitorItemConfig>)Invoke(settings, "DraftItems")!;
         Check(draft.Count(k => k.VisibleInPanel) == frame.Values.Count(p => p.Value.HasValue), "Select available only");
+        Check(draft.Single(i => i.Key == "GPU.Load").VisibleInPanel, "Brief missing field keeps recent availability");
         Check(config.MonitorItems.Count(x => x.VisibleInPanel) == ExampleKeys.Length, "Unsaved draft is isolated");
         nav[0].PerformClick();
+        var preview = Field<IslandLayout>(settings, "_previewLayout");
+        var target = config.DeepClone();
+        target.MonitorItems = draft;
+        var expected = new IslandLayout(target, area.Width, island.DeviceDpi, area.Height);
+        Check(preview.Pages.Length == expected.Pages.Length && preview.Width == expected.Width,
+            "Preview uses target work area before scaling to the settings panel");
+        var dock = Field<ComboBox>(settings, "_position");
+        dock.SelectedIndex = 2;
+        settings.SyncPosition();
+        Check(dock.SelectedIndex == 2, "Live dock sync cannot overwrite an unsaved choice");
+        dock.SelectedIndex = 0;
         var size = Field<NumericUpDown>(settings, "_fontSize");
         size.Focus();
         size.Value = 24;
@@ -215,6 +244,67 @@ internal static partial class Program
         }
         settings.Close();
         Pump(20);
+    }
+
+    private static void TooltipAndQueue()
+    {
+        var cfg = new Settings
+        {
+            FloatBarAnimations = false, FloatBarPinned = true, TrackDailyTraffic = false,
+            MonitorItems = [new() { Key = "CPU.Load" }]
+        };
+        using var island = new FloatBarForm(cfg, useShell: false, () => Point.Empty);
+        _ = island.Handle;
+        var monitor = Field<HardwareMonitor>(island, "_monitor");
+        Check(monitor.StopAsync().Wait(2000), "Stop live source before controlled UI observations");
+        Pump(20);
+        var plan = Field<SamplingPlan>(monitor, "_plan");
+        var layout = Field<IslandLayout>(island, "_layout");
+        var box = layout.Pages[0][0].Bounds;
+        var point = new Point(box.Left + box.Width / 2, box.Top + box.Height / 2);
+        var tooltip = Field<ToolTip>(island, "_tip");
+        var histories = Field<Dictionary<string, MetricHistory>>(island, "_history");
+        histories.Clear();
+        long time = SamplingClock.Milliseconds;
+        void Queue(float value) => Invoke(island, "PostSample", new SampleFrame(plan, time += 100,
+            new() { ["CPU.Load"] = value }, SensorStatus.Starting, "", [], 0, 0));
+        Queue(10);
+        Pump(20);
+        Invoke(island, "HoverAt", point, false);
+        Check(tooltip.GetToolTip(island)?.Contains("10") == true, "Initial tooltip");
+        Queue(90);
+        Pump(30);
+        Check(tooltip.GetToolTip(island)?.Contains("90") == true, "Stationary pointer sees the latest tooltip");
+        Queue(99);
+        Queue(15);
+        Pump(30);
+        Check(histories["CPU.Load"].Summary()?.Max == 99 &&
+            Field<SampleFrame>(island, "_sample").Values["CPU.Load"] == 15, "Coalesced repaint keeps intermediate peak");
+        Invoke(island, "ToggleDetail", "CPU.Load");
+        var renderer = Field<IslandRenderer>(island, "_renderer");
+        var chart = layout.Chart;
+        Check(renderer.PlotArea.Contains(chart.Left, chart.Top), "Plot is interactive after expanding a metric");
+        void Move(int x, int y) => Invoke(island, "OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, x, y, 0));
+        int height = chart.Top + chart.Height / 2;
+        Move(chart.Left, height);
+        Check(Field<IslandHit>(island, "_hover").ChartX == chart.Left && island.Cursor == Cursors.Cross &&
+            string.IsNullOrEmpty(tooltip.GetToolTip(island)), "Entering plot shows crosshair without the old metric tooltip");
+        Move(chart.Right, height);
+        Pump(60);
+        Check(Field<IslandHit>(island, "_hover").ChartX == chart.Right,
+            "Moving horizontally inside one detail hit updates the cursor");
+        Move(chart.Left - 1, height);
+        Check(Field<IslandHit>(island, "_hover").ChartX == null && island.Cursor != Cursors.Cross,
+            "Statistics area is outside the graph");
+        Move(chart.Right, chart.Bottom + 2);
+        Check(Field<IslandHit>(island, "_hover").ChartX == chart.Right, "Axis is part of plot hover");
+        Invoke(island, "OnMouseLeave", EventArgs.Empty);
+        Check(Field<IslandHit>(island, "_hover") == default && island.Cursor == Cursors.Default,
+            "Pointer exit clears chart hover even while pinned");
+        Move(chart.Right, height);
+        Invoke(island, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, chart.Right, height, 0));
+        Invoke(island, "OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, chart.Right - 1, height, 0));
+        Check(renderer.PlotArea.IsEmpty && island.Height == layout.Height, "Click still closes a hovered chart");
     }
 
     // Exercise WM_MOUSELEAVE gaps without moving the user's physical cursor.

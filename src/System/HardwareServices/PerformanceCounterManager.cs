@@ -24,6 +24,7 @@ internal sealed class PerformanceCounterManager : IDisposable
     public float? CpuFrequency { get; private set; }
     public float? PackagePower { get; private set; }
     public float? SystemPower { get; private set; }
+    public float RamTotalGb { get; private set; }
     public float? MemoryLoad { get; private set; }
     public float? DiskRead { get; private set; }
     public float? DiskWrite { get; private set; }
@@ -82,7 +83,7 @@ internal sealed class PerformanceCounterManager : IDisposable
         MemoryLoad = null;
         if (GlobalMemoryStatusEx(ref memory) && memory.Total > 0 && memory.Available <= memory.Total)
         {
-            Settings.DetectedRamTotalGB = (float)(memory.Total / 1073741824d);
+            RamTotalGb = (float)(memory.Total / 1073741824d);
             MemoryLoad = (float)((memory.Total - memory.Available) * 100d / memory.Total);
         }
     }
@@ -105,11 +106,14 @@ internal sealed class PerformanceCounterManager : IDisposable
     internal static float? BusyPercent(ulong idle, ulong total) =>
         total == 0 || idle > total ? null : (float)((total - idle) * 100d / total);
 
+    public bool SmbAvailable => _collected && (_smbClientRead != IntPtr.Zero || _smbServerRead != IntPtr.Zero ||
+        _smbClientWrite != IntPtr.Zero || _smbServerWrite != IntPtr.Zero);
+
     public (long UpBytes, long DownBytes) GetEstimatedSmbBytes(double seconds)
     {
         double up = (Read(_smbClientWrite) ?? 0) + (Read(_smbServerWrite) ?? 0);
         double down = (Read(_smbClientRead) ?? 0) + (Read(_smbServerRead) ?? 0);
-        return ((long)(up * seconds * 1.2), (long)(down * seconds * 1.2));
+        return ((long)(up * seconds), (long)(down * seconds));
     }
 
     private IntPtr Add(string name) => PdhAddEnglishCounterW(_query, name, 0, out var counter) == 0

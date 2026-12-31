@@ -9,6 +9,8 @@ internal static class MetricUtils
     public const int STATE_SAFE = 0;
     public const int STATE_WARN = 1;
     public const int STATE_CRIT = 2;
+    public const int INTENSITY_HIGH = 3;
+    public const int INTENSITY_PEAK = 4;
     private const double MiB = 1_048_576d;
     private static readonly string[] Sizes = ["KB", "MB", "GB", "TB", "PB"];
     private static readonly string[] Rates = ["KB/s", "MB/s", "GB/s", "TB/s", "PB/s"];
@@ -36,7 +38,7 @@ internal static class MetricUtils
             : ($"{span.Hours}", "h", $"{span.Minutes:00}", "m");
     }
 
-    public static (string Value, string Unit) FormatReading(string key, float? reading, Settings cfg, bool estimated = false)
+    public static (string Value, string Unit) FormatReading(string key, float? reading, Settings cfg, bool estimated = false, float total = 0)
     {
         if (reading is not float value || !float.IsFinite(value)) return ("—", "");
         switch (GetType(key))
@@ -49,7 +51,6 @@ internal static class MetricUtils
             case MetricType.DataSize:
                 return Size(value, Sizes);
             case MetricType.Memory:
-                float total = key == "GPU.VRAM" ? Settings.DetectedGpuVramTotalGB : Settings.DetectedRamTotalGB;
                 if (key == "MEM.Load" && total <= 0) return ("—", "");
                 return (key == "MEM.Load" || cfg.MemoryDisplayMode == 1) && total > 0
                     ? Size(value * 0.01d * total * 1073741824d, Sizes)
@@ -110,6 +111,6 @@ internal static class MetricUtils
             _ => 0
         };
         if (peak <= 0) return STATE_SAFE;
-        return value >= peak * 0.90 ? STATE_CRIT : value >= peak * 0.80 ? STATE_WARN : STATE_SAFE;
+        return value >= peak * 0.90 ? INTENSITY_PEAK : value >= peak * 0.80 ? INTENSITY_HIGH : STATE_SAFE;
     }
 }

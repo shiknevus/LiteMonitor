@@ -11,6 +11,17 @@ internal static class IslandDesktop
         return saved ?? Screen.PrimaryScreen ?? displays[0];
     }
 
+    public static int DpiFor(Screen screen, int fallback)
+    {
+        var bounds = screen.Bounds;
+        IntPtr monitor = MonitorFromPoint(new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2), 2);
+        return monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out uint dpi, out _) == 0 && dpi > 0
+            ? (int)dpi : fallback;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+
     public static bool Fullscreen(Screen screen, IntPtr island)
     {
         var hwnd = GetForegroundWindow();

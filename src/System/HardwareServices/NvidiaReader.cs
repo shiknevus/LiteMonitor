@@ -7,13 +7,13 @@ namespace LiteMonitor.src.SystemServices;
 /// Query only the NVIDIA properties shown in the island. Never guess which
 /// board index corresponds to an LHM device on a multi-NVIDIA machine.
 /// </summary>
-internal sealed class NvidiaReader : IDisposable
+internal sealed class NvidiaReader : IGpuReader
 {
     private IntPtr _device;
     private bool _initialized;
     private long _retryAt;
     private string? _name;
-    public bool IsOpen => _device != IntPtr.Zero;
+    public float TotalGb { get; private set; }
 
     public bool TryOpen(string selectedName)
     {
@@ -65,7 +65,7 @@ internal sealed class NvidiaReader : IDisposable
                     return clock;
                 case "GPU.VRAM" when nvmlDeviceGetMemoryInfo(_device, out var mem) == 0:
                     if (mem.Total == 0 || mem.Used > mem.Total) return null;
-                    Settings.DetectedGpuVramTotalGB = (float)(mem.Total / 1073741824d);
+                    TotalGb = (float)(mem.Total / 1073741824d);
                     return (float)(mem.Used * 100d / mem.Total);
             }
         }
@@ -95,6 +95,7 @@ internal sealed class NvidiaReader : IDisposable
         _initialized = false;
         _device = IntPtr.Zero;
         _name = null;
+        TotalGb = 0;
     }
 
     [StructLayout(LayoutKind.Sequential)]

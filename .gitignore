@@ -12,5 +12,6 @@ settings.json
 settings.json.bak
 settings.json.tmp
 TrafficHistory.json*
-LiteMonitor_Error.log
+LiteMonitor_Error.log*
+settings.json.lock
 LiteMonitor_Diagnostics.txt

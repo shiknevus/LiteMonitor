@@ -7,10 +7,13 @@ internal sealed class SamplingPlan
 {
     public Settings Config { get; }
     public string[] Keys { get; }
+    public bool TrackNetwork => Network || Config.TrackDailyTraffic;
+    public string[] GpuKeys { get; }
     public string[] SensorKeys { get; }
     public bool TotalPower { get; }
     public bool Network { get; }
     public bool Gpu { get; }
+    public bool DisplayGpu { get; }
     public bool Sensors { get; }
     public bool DiskIO { get; }
     public bool InspectAll { get; }
@@ -22,6 +25,7 @@ internal sealed class SamplingPlan
         InspectAll == other.InspectAll && Config.RefreshMs == other.Config.RefreshMs &&
         Config.UseWinPerCounters == other.Config.UseWinPerCounters &&
         Config.IgnoreSmbTraffic == other.Config.IgnoreSmbTraffic &&
+        Config.TrackDailyTraffic == other.Config.TrackDailyTraffic &&
         Config.PreferredNetwork == other.Config.PreferredNetwork &&
         Config.PreferredGpu == other.Config.PreferredGpu && Config.PreferredDisk == other.Config.PreferredDisk &&
         Keys.Length == other.Keys.Length && Keys.All(other.Has);
@@ -39,59 +43,30 @@ internal sealed class SamplingPlan
         SensorKeys = TotalPower
             ? Keys.Concat(["CPU.Power", "CPU.Platform", "GPU.Power", "BAT.Power"]).Distinct().ToArray()
             : Keys;
+        GpuKeys = SensorKeys.Where(k => k.StartsWith("GPU.", StringComparison.Ordinal)).ToArray();
         Network = HasGroup("NET.") || HasGroup("DATA.");
-        Gpu = TotalPower || HasGroup("GPU.");
+        DisplayGpu = HasGroup("GPU.");
+        Gpu = TotalPower || DisplayGpu;
         DiskIO = Has("DISK.Read") || Has("DISK.Write") || Has("DISK.Activity");
         Sensors = Array.Exists(Keys, key => key is not ("NET.Up" or "NET.Down" or "DATA.DayDown" or "DATA.DayUp"
             or "DASH.Uptime" or "MEM.Load" or "MEM.Percent" or "CPU.Load"));
     }
 }
 
-internal sealed record SensorStatus(
-    bool Ready, bool PawnIo, string Gpu, string Disk,
-    HardwareScanner.GpuOption[] Gpus, string[] Disks, string? Error = null, bool IsNvidia = false,
-    bool IsDiscrete = false)
-{
-    public static readonly SensorStatus Starting = new(false, false, "", "", [], []);
-}
-
-internal sealed record SampleFrame(SamplingPlan Plan, long Timestamp, Dictionary<string, float?> Values,
-    SensorStatus Sensors, string Network, string[] Networks, double SampleMs, double SensorMs,
-    PowerReading Power = default, bool NativePackage = false)
-{
-    public string? Problem(string key)
-    {
-        if (Values.GetValueOrDefault(key) is float v && float.IsFinite(v)) return null;
-        if (key.StartsWith("NET.", StringComparison.Ordinal)) return Network.Length == 0 ? "没有已连接的网卡" : "正在建立网速采样基准";
-        if (key is "CPU.Load" or "MEM.Load" or "MEM.Percent") return "正在读取系统计数器";
-        if (!Sensors.Ready) return "正在检测硬件";
-        if (Sensors.Error != null) return Sensors.Error;
-        if (key == "SYS.Power") return Power.Description;
-        if (key is "CPU.Temp" or "CPU.Power" or "MOBO.Temp" && !Sensors.PawnIo)
-            return "未检测到 PawnIO，当前传感器无读数";
-        if (key.StartsWith("FAN.", StringComparison.Ordinal)) return "固件未提供此风扇的转速";
-        if (key.StartsWith("BAT.", StringComparison.Ordinal)) return "未检测到电池或对应传感器";
-        if (key.StartsWith("GPU.", StringComparison.Ordinal)) return Sensors.Gpu.Length == 0 ? "未检测到显卡" : "所选显卡未提供此读数";
-        if (key == "DISK.Temp") return "所选磁盘未提供有效温度";
-        if (key == "MOBO.Temp") return "主板固件未提供可用的温度传感器";
-        return "设备或驱动未提供有效读数";
-    }
-}
-
-/// <summary>
-/// Two non-overlapping workers. Native Windows metrics keep their cadence even
-/// while a driver is opening, waiting on SMART, or recovering after resume.
-/// The UI only receives complete, immutable-by-convention frames.
-/// </summary>
+/// <summary>The clock owns Windows counters, a separate worker owns LHM,
+/// and one coalescing worker serializes all direct NVIDIA driver calls.</summary>
 internal sealed class HardwareMonitor : IDisposable
 {
     private readonly PerformanceCounterManager _counters = new();
     private readonly NetworkManager _network = new();
-    private readonly HardwareValueProvider _provider = new();
-    private readonly NvidiaReader _nvidia = new();
-    private volatile SamplingPlan? _nativeGpuPlan;
-    private volatile SamplingPlan? _nativePackagePlan;
-    private volatile bool _needClockFallback;
+    private readonly ISensorProvider _provider;
+    private readonly GpuSampler _gpu;
+    private readonly object _shutdown = new();
+    private Task? _stopping;
+    private (string Name, Task Worker)[] _shutdownSteps = [];
+    internal string[] PendingShutdownSteps => _shutdownSteps.Where(s => !s.Worker.IsCompleted).Select(s => s.Name).ToArray();
+    private sealed record WorkerState(SamplingPlan Plan, int Revision, SensorDemand Demand);
+    private volatile WorkerState? _workerState;
     private readonly SamplingClock _timer;
     private readonly System.Threading.Timer _sensorTimer;
     private volatile SamplingPlan _plan;
@@ -102,14 +77,15 @@ internal sealed class HardwareMonitor : IDisposable
     private volatile bool _disposed;
     private long _nextSave = Environment.TickCount64 + 60_000;
     private int _savePending;
-    private volatile bool _needDiskFallback;
     private int _diskFailures;
-    private int _gpuFailures;
+    public bool IsCurrent(SampleFrame sample) => sample.Plan == _plan && sample.Revision == Volatile.Read(ref _refresh);
 
     public event Action<SampleFrame>? Sampled;
 
-    public HardwareMonitor(Settings config)
+    public HardwareMonitor(Settings config, IGpuReader? gpu = null, ISensorProvider? provider = null)
     {
+        _provider = provider ?? new SensorProvider();
+        _gpu = new GpuSampler(gpu ?? new NvidiaReader());
         _plan = new SamplingPlan(config, false);
         _timer = new SamplingClock(ReadWindows);
         _sensorTimer = new System.Threading.Timer(ReadSensors);
@@ -125,6 +101,15 @@ internal sealed class HardwareMonitor : IDisposable
         int period = plan.Config.RefreshMs;
         _sensorTimer.Change(plan.Sensors ? 0 : Timeout.Infinite, period);
         _timer.Change(period);
+    }
+
+    public bool Enhanced => _provider is SensorProvider { Remote: true };
+
+    public void SetReader(SensorBridge? reader)
+    {
+        if (_disposed || _provider is not SensorProvider sensors) { reader?.Dispose(); return; }
+        sensors.SetReader(reader);
+        Refresh();
     }
 
     public void Refresh()
@@ -147,12 +132,14 @@ internal sealed class HardwareMonitor : IDisposable
             int refresh = Volatile.Read(ref _refresh);
             if (plan.Sensors)
             {
-                var result = _provider.Poll(plan, _needDiskFallback, _needClockFallback,
-                    _nativeGpuPlan == plan, _nativePackagePlan == plan);
-                if (!_disposed && _plan == plan && refresh == Volatile.Read(ref _refresh)) _slow = result;
+                var worker = _workerState;
+                var demand = worker?.Plan == plan && worker.Revision == refresh ? worker.Demand : default;
+                var result = _provider.Poll(plan, demand);
+                if (!_disposed && _plan == plan && refresh == Volatile.Read(ref _refresh))
+                    _slow = result with { Revision = refresh };
             }
         }
-        catch (Exception ex) { Debug.WriteLine(ex); }
+        catch (Exception ex) { Diagnostics.Report("慢速采样", ex); }
         finally { Volatile.Write(ref _polling, 0); }
     }
 
@@ -169,103 +156,48 @@ internal sealed class HardwareMonitor : IDisposable
                 _refreshSeen = refresh;
                 _counters.Dispose();
                 _counterPlan = null;
-                _nativeGpuPlan = null;
-                _nativePackagePlan = null;
-                _nvidia.Reset();
+                _workerState = null;
             }
             if (_counterPlan != plan)
             {
                 bool enabled = cfg.UseWinPerCounters;
                 _counters.Configure(enabled && plan.Has("CPU.Load"), enabled && plan.Has("CPU.Clock"),
-                    enabled && plan.DiskIO && cfg.PreferredDisk.Length == 0, plan.Network && cfg.IgnoreSmbTraffic,
+                    enabled && plan.DiskIO && cfg.PreferredDisk.Length == 0, cfg.TrackDailyTraffic && cfg.IgnoreSmbTraffic,
                     enabled && (plan.TotalPower || plan.Has("CPU.Power")), enabled && plan.TotalPower);
                 _counterPlan = plan;
-                _needDiskFallback = false;
                 _diskFailures = 0;
             }
 
             long started = Stopwatch.GetTimestamp();
             _counters.Update();
-            (float? Up, float? Down) speed = plan.Network ? _network.Update(cfg, _counters) : default;
+            (float? Up, float? Down) speed = default;
+            if (plan.TrackNetwork) speed = _network.Update(cfg, _counters, plan.Network);
+            else _network.Pause();
             var traffic = plan.Network ? TrafficLogger.Current.GetTodayStats() : default;
             var slow = _slow;
-            if (slow != null && (Environment.TickCount64 - slow.Finished > Math.Max(5000, cfg.RefreshMs * 3) ||
-                slow.Plan.Config.PreferredGpu != cfg.PreferredGpu || slow.Plan.Config.PreferredDisk != cfg.PreferredDisk))
-                slow = null;
-            _needClockFallback = plan.Has("CPU.Clock") && _counters.CpuFrequency == null;
-            _nativePackagePlan = _counters.PackagePower.HasValue ? plan : null;
-            if (_nvidia.IsOpen && (!plan.Gpu || slow?.Status is { Ready: true, IsNvidia: false }))
-                _nvidia.Reset();
-            bool nvml = plan.Gpu && slow?.Status.IsNvidia == true && _nvidia.TryOpen(slow.Status.Gpu);
-            bool nativeOnly = nvml;
-            bool gpuRead = false;
-            float? cpuWatts = _counters.PackagePower ?? slow?.Values.GetValueOrDefault("CPU.Power");
-            float? gpuWatts = null;
-            if (nvml && (plan.TotalPower || plan.Has("GPU.Power")))
-            {
-                gpuWatts = _nvidia.Read("GPU.Power");
-                nativeOnly &= gpuWatts.HasValue;
-                gpuRead = gpuWatts.HasValue;
-            }
-            gpuWatts ??= slow?.Values.GetValueOrDefault("GPU.Power");
-            var power = plan.TotalPower
-                ? PowerReading.Select(_counters.SystemPower, slow?.Values.GetValueOrDefault("BAT.Power"),
-                    slow?.Values.GetValueOrDefault("CPU.Platform"), cpuWatts,
-                    slow?.Status.IsDiscrete == true ? gpuWatts : slow?.Values.GetValueOrDefault("SYS.Discrete"))
-                : default;
-            if (plan.DiskIO && (plan.Has("DISK.Read") && _counters.DiskRead == null ||
+            if (slow?.Plan != plan || slow.Revision != refresh) slow = null;
+            var status = slow?.Status ?? SensorStatus.Starting;
+            bool clockFallback = plan.Has("CPU.Clock") && _counters.CpuFrequency == null;
+            long now = Environment.TickCount64;
+            bool needPower = plan.Has("GPU.Power") || plan.TotalPower && status.IsDiscrete &&
+                !PowerReading.Select(_counters.SystemPower, slow?.Read("BAT.Power", now),
+                    slow?.Read("CPU.Platform", now), null, null).Watts.HasValue;
+            var gpu = _gpu.Update(plan, refresh, status, needPower);
+            bool skipGpu = !plan.DisplayGpu && !needPower ||
+                gpu?.Covers(needPower, now) == true;
+            bool aggregate = cfg.UseWinPerCounters && cfg.PreferredDisk.Length == 0;
+            bool missing = aggregate && plan.DiskIO && (plan.Has("DISK.Read") && _counters.DiskRead == null ||
                 plan.Has("DISK.Write") && _counters.DiskWrite == null ||
-                plan.Has("DISK.Activity") && _counters.DiskActivity == null))
-                _needDiskFallback = ++_diskFailures >= 3;
-            else
-            {
-                _diskFailures = 0;
-                _needDiskFallback = false;
-            }
-
-            var values = new Dictionary<string, float?>(plan.Keys.Length, StringComparer.OrdinalIgnoreCase);
-            foreach (var key in plan.Keys)
-            {
-                float? value = key switch
-                {
-                    "CPU.Load" => _counters.CpuLoad,
-                    "CPU.Clock" => _counters.CpuFrequency,
-                    "CPU.Power" => cpuWatts,
-                    "GPU.Power" => gpuWatts,
-                    "SYS.Power" => power.Watts,
-                    "MEM.Load" or "MEM.Percent" => _counters.MemoryLoad,
-                    "DISK.Read" => _counters.DiskRead,
-                    "DISK.Write" => _counters.DiskWrite,
-                    "DISK.Activity" => _counters.DiskActivity,
-                    "NET.Down" => speed.Down,
-                    "NET.Up" => speed.Up,
-                    "DATA.DayDown" => traffic.down,
-                    "DATA.DayUp" => traffic.up,
-                    "DASH.Uptime" => Uptime.Seconds,
-                    _ when nvml && key.StartsWith("GPU.", StringComparison.Ordinal) => _nvidia.Read(key),
-                    _ => null
-                };
-                if (nvml && key.StartsWith("GPU.", StringComparison.Ordinal))
-                {
-                    gpuRead |= value.HasValue;
-                    nativeOnly &= value.HasValue;
-                }
-                value ??= slow?.Values.GetValueOrDefault(key);
-                values[key] = value is float reading && float.IsFinite(reading) ? value : null;
-            }
-
-            _nativeGpuPlan = nativeOnly ? plan : null;
-            if (!nvml || gpuRead) _gpuFailures = 0;
-            else if (++_gpuFailures >= 3)
-            {
-                _nvidia.RetryLater();
-                _gpuFailures = 0;
-            }
-            if (!_disposed && plan == _plan)
-                Sampled?.Invoke(new SampleFrame(plan, SamplingClock.Milliseconds, values,
-                    slow?.Plan == plan ? slow.Status : SensorStatus.Starting,
-                    _network.SelectedName, _network.Names, Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-                    slow?.DurationMs ?? 0, power, _counters.PackagePower.HasValue));
+                plan.Has("DISK.Activity") && _counters.DiskActivity == null);
+            _diskFailures = missing ? Math.Min(3, _diskFailures + 1) : 0;
+            var demand = new SensorDemand(_diskFailures >= 3, clockFallback, skipGpu,
+                _counters.PackagePower.HasValue, _counters.SystemPower.HasValue);
+            var previous = _workerState;
+            if (previous?.Plan != plan || previous.Revision != refresh || previous.Demand != demand)
+                _workerState = new WorkerState(plan, refresh, demand);
+            var frame = FrameBuilder.Build(plan, _counters, slow, gpu, _network, speed, traffic,
+                demand.DiskFallback, now, refresh, started);
+            if (!_disposed && IsCurrent(frame)) Sampled?.Invoke(frame);
 
             if (Environment.TickCount64 >= _nextSave && Interlocked.Exchange(ref _savePending, 1) == 0)
             {
@@ -277,18 +209,42 @@ internal sealed class HardwareMonitor : IDisposable
                 });
             }
         }
-        catch (Exception ex) { Debug.WriteLine(ex); }
+        catch (Exception ex) { Diagnostics.Report("系统采样", ex); }
+    }
+
+    public Task StopAsync()
+    {
+        lock (_shutdown)
+        {
+            if (_stopping != null) return _stopping;
+            _disposed = true;
+            _sensorTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            _shutdownSteps =
+            [
+                ("NVML", _gpu.StopAsync()),
+                ("Windows 计数器及网卡", Task.Run(() =>
+                {
+                    _timer.Dispose();
+                    _network.Dispose();
+                    _counters.Dispose();
+                })),
+                ("硬件传感器", Task.Run(async () =>
+                {
+                    await _sensorTimer.DisposeAsync().ConfigureAwait(false);
+                    _provider.Dispose();
+                }))
+            ];
+            return _stopping = Task.WhenAll(_shutdownSteps.Select(item => item.Worker));
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _timer.Dispose();
-        _sensorTimer.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        _network.Dispose();
-        _nvidia.Dispose();
-        _counters.Dispose();
-        _provider.Dispose();
+        try
+        {
+            if (!StopAsync().Wait(TimeSpan.FromSeconds(2)))
+                Diagnostics.Write("停止采样超时", "仍在等待 " + string.Join("、", PendingShutdownSteps));
+        }
+        catch (AggregateException ex) { Diagnostics.Write("停止采样", ex.ToString()); }
     }
 }

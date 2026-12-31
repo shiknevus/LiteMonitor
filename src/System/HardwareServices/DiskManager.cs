@@ -7,19 +7,28 @@ internal sealed class DiskManager
 {
     private IHardware? _drive;
     private ISensor? _temperature, _read, _write, _activity;
-    public string SelectedName => _drive?.Name ?? "";
+    public DeviceOption[] Options { get; private set; } = [];
+    public string SelectedName { get; private set; } = "";
+    public string SelectedId { get; private set; } = "";
 
     public void Bind(IComputer computer, Settings cfg)
     {
         var disks = computer.Hardware.Where(h => h.HardwareType == HardwareType.Storage).ToArray();
-        _drive = Find(cfg.PreferredDisk) ?? Find(cfg.LastAutoDisk)
-            ?? disks.FirstOrDefault(disk => FindBestTempSensor(disk) != null)
-            ?? disks.FirstOrDefault();
+        Options = HardwareScanner.Options(disks);
+        var match = DeviceOption.Resolve(Options, cfg.PreferredDisk, out bool ambiguous);
+        _drive = null;
+        if (!ambiguous)
+        {
+            match ??= DeviceOption.Resolve(Options, cfg.LastAutoDisk, out _);
+            _drive = match != null ? disks[Array.IndexOf(Options, match)] :
+                disks.OrderBy(HardwareScanner.Id, StringComparer.Ordinal)
+                    .MinBy(disk => FindBestTempSensor(disk) == null ? 1 : 0);
+        }
+        var option = _drive == null ? null : Options[Array.IndexOf(disks, _drive)];
+        SelectedName = option?.Label ?? "";
+        SelectedId = option?.Value ?? "";
         _temperature = _read = _write = _activity = null;
         BindSensors();
-
-        IHardware? Find(string name) => disks.FirstOrDefault(disk =>
-            disk.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
     }
 
     private void BindSensors()

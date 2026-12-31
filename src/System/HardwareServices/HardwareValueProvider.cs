@@ -1,19 +1,49 @@
 using System.Diagnostics;
+using LiteMonitor.src.Core;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.PawnIo;
 
 namespace LiteMonitor.src.SystemServices;
 
 internal sealed record SensorFrame(SamplingPlan Plan, long Finished, Dictionary<string, float?> Values,
-    SensorStatus Status, double DurationMs);
+    SensorStatus Status, double DurationMs)
+{
+    public Dictionary<string, long> Times { get; init; } = [];
+    public float VramGb { get; init; }
+    public int Revision { get; init; }
+    public long TimeOf(string key) => Times.GetValueOrDefault(key, Finished);
+
+    public bool Expired(string key, long now)
+    {
+        int ttl = key switch
+        {
+            "DISK.Temp" => 12_000,
+            "FAN.1" or "FAN.2" or "MOBO.Temp" or "BAT.Percent" or "BAT.Voltage" or "BAT.Power" => 7500,
+            _ => 5000
+        };
+        return now - TimeOf(key) > Math.Max(ttl, Plan.Config.RefreshMs * 3);
+    }
+
+    public float? Read(string key, long now) => !Expired(key, now) ? Values.GetValueOrDefault(key) : null;
+}
+
+internal readonly record struct SensorDemand(bool DiskFallback, bool ClockFallback, bool SkipGpu,
+    bool NativePackage, bool SystemMeter);
+
+internal interface ISensorProvider : IDisposable
+{
+    void ForceRefresh();
+    SensorFrame Poll(SamplingPlan plan, SensorDemand demand);
+}
 
 /// <summary>
 /// Exclusive owner of the LHM hardware graph. Work is paced by elapsed time,
 /// not a modulo of the wall clock (which ran a slow scan ten times at 100 ms).
 /// </summary>
-internal sealed class HardwareValueProvider : IDisposable
+internal sealed class HardwareValueProvider : ISensorProvider
 {
     private readonly Computer _computer = new();
+    private readonly bool _elevated = SensorBridge.IsAdministrator;
     private readonly SensorMap _map = new();
     private readonly DiskManager _disk = new();
     private readonly FirmwareSensors _firmware = new();
@@ -21,6 +51,9 @@ internal sealed class HardwareValueProvider : IDisposable
     private Dictionary<string, ISensor> Sensors => _map.Readings;
     private SensorStatus _status = SensorStatus.Starting;
     private Dictionary<string, float?>? _snapshot;
+    private readonly Dictionary<string, long> _times = new();
+    private Dictionary<string, long> _publishedTimes = [];
+    private float _vramGb;
     private SamplingPlan? _plan;
     private string[] _gpuKeys = [], _cpuKeys = [], _boardKeys = [], _batteryKeys = [], _diskKeys = [], _fans = [];
     private bool _open, _probeGpu, _gpuNative;
@@ -33,7 +66,7 @@ internal sealed class HardwareValueProvider : IDisposable
 
     public void ForceRefresh() => Interlocked.Exchange(ref _force, 1);
 
-    public SensorFrame Poll(SamplingPlan plan, bool diskFallback, bool clockFallback, bool nativeGpu, bool nativePackage)
+    public SensorFrame Poll(SamplingPlan plan, SensorDemand demand)
     {
         var started = Stopwatch.GetTimestamp();
         long now = Environment.TickCount64;
@@ -45,27 +78,32 @@ internal sealed class HardwareValueProvider : IDisposable
             if (force) ResetComputer();
             if (_plan != plan || !_open) Bind(plan);
             else if (_map.Expired) CacheSensors(plan);
-            if (diskFallback != _diskFallback)
+            if (demand.DiskFallback != _diskFallback)
             {
-                _diskFallback = diskFallback;
+                _diskFallback = demand.DiskFallback;
                 _nextDisk = 0;
             }
 
-            if (nativeGpu && !_gpuNative)
+            if (demand.SkipGpu && !_gpuNative)
             {
                 // Never replay an old GPU reading if a native query later fails.
-                foreach (var key in _gpuKeys) _values.Remove(key);
+                foreach (var key in _gpuKeys)
+                {
+                    _values.Remove(key);
+                    _times.Remove(key);
+                }
                 _snapshot = null;
                 _nextGpu = 0;
             }
-            _gpuNative = nativeGpu;
-            if (!nativeGpu && _gpuKeys.Length > 0 && now >= _nextGpu)
+            _gpuNative = demand.SkipGpu;
+            if (!demand.SkipGpu && _gpuKeys.Length > 0 && now >= _nextGpu)
             {
                 _snapshot = null;
                 try
                 {
                     var t = Stopwatch.GetTimestamp();
                     ReadGpu(plan);
+                    Stamp(_gpuKeys);
                     _nextGpu = now + (Stopwatch.GetElapsedTime(t).TotalMilliseconds > 30 ? 490 : 0);
                     _gpuFailures = 0;
                 }
@@ -79,8 +117,9 @@ internal sealed class HardwareValueProvider : IDisposable
 
             // On some laptops an LHM sweep costs hundreds of milliseconds. The
             // Windows package counter can refresh power without that sweep.
-            if (_cpuKeys.Length > 0 && now >= _nextCpu && (clockFallback || plan.Has("CPU.Temp") ||
-                (!nativePackage && (plan.TotalPower || plan.Has("CPU.Power"))) || (plan.TotalPower && now >= _nextPlatform)))
+            bool needSystem = plan.TotalPower && !demand.SystemMeter;
+            if (_cpuKeys.Length > 0 && now >= _nextCpu && (demand.ClockFallback || plan.Has("CPU.Temp") ||
+                (!demand.NativePackage && (needSystem || plan.Has("CPU.Power"))) || (needSystem && now >= _nextPlatform)))
             {
                 _snapshot = null;
                 _nextCpu = now + 480;
@@ -104,11 +143,16 @@ internal sealed class HardwareValueProvider : IDisposable
                             _ => ReadSensor(key)
                         };
                     }
+                    Stamp(_cpuKeys);
                     _nextPlatform = _values.GetValueOrDefault("CPU.Platform").HasValue ? 0 : now + 60_000;
                 }
                 catch (Exception ex) { Invalidate(_cpuKeys, ex); }
             }
-            else if (now - _lastCpu > 5000 && _values.Remove("CPU.Power")) _snapshot = null;
+            else if (now - _lastCpu > 5000 && _values.Remove("CPU.Power"))
+            {
+                _times.Remove("CPU.Power");
+                _snapshot = null;
+            }
 
             if ((_boardKeys.Length > 0 || _fans.Length > 0) && now >= _nextBoard)
             {
@@ -121,6 +165,7 @@ internal sealed class HardwareValueProvider : IDisposable
                             UpdateBranch(hardware);
                     foreach (var key in _boardKeys)
                         _values[key] = key == "MOBO.Temp" ? ValidTemp(ReadSensor(key)) : ReadSensor(key);
+                    Stamp(_boardKeys);
                 }
                 catch (Exception ex) { Invalidate(_boardKeys, ex); }
             }
@@ -133,13 +178,14 @@ internal sealed class HardwareValueProvider : IDisposable
                 {
                     UpdateHardware(HardwareType.Battery);
                     foreach (var key in _batteryKeys) _values[key] = BatteryService.GetBatteryValue(key, Sensors);
+                    Stamp(_batteryKeys);
                 }
                 catch (Exception ex) { Invalidate(_batteryKeys, ex); }
             }
 
             // Selecting an integrated GPU for its load must not add its watts
             // to a CPU package that already includes that GPU.
-            if (plan.TotalPower && _map.OtherDiscreteGpu != null && now >= _nextOtherGpu)
+            if (needSystem && _map.OtherDiscreteGpu != null && now >= _nextOtherGpu)
             {
                 _snapshot = null;
                 _nextOtherGpu = now + 490;
@@ -151,8 +197,9 @@ internal sealed class HardwareValueProvider : IDisposable
                     {
                         _map.OtherDiscreteGpu.Update();
                         _values["SYS.Discrete"] = ReadSensor("SYS.Discrete");
+                        _times["SYS.Discrete"] = Environment.TickCount64;
                     }
-                    catch (Exception ex) { Debug.WriteLine(ex); }
+                    catch (Exception ex) { Diagnostics.Report("硬件采集", ex); }
                 }
             }
 
@@ -165,6 +212,7 @@ internal sealed class HardwareValueProvider : IDisposable
                 {
                     _disk.Update();
                     foreach (var key in _diskKeys) _values[key] = _disk.GetValue(key);
+                    Stamp(_diskKeys);
                 }
                 catch (Exception ex) { Invalidate(_diskKeys, ex); }
             }
@@ -176,13 +224,14 @@ internal sealed class HardwareValueProvider : IDisposable
                 try
                 {
                     foreach (var key in _fans) _values[key] = _firmware.ReadFan(key == "FAN.1" ? 1 : 2) ?? ReadSensor(key);
+                    Stamp(_fans);
                 }
                 catch (Exception ex) { Invalidate(_fans, ex); }
             }
         }
         catch (Exception ex)
         {
-            Debug.WriteLine(ex);
+            Diagnostics.Report("硬件采集", ex);
             ResetComputer();
             _plan = plan;
             _values.Clear();
@@ -193,9 +242,25 @@ internal sealed class HardwareValueProvider : IDisposable
         return Snapshot(plan, started);
     }
 
-    private SensorFrame Snapshot(SamplingPlan plan, long started) =>
-        new(plan, Environment.TickCount64, _snapshot ??= new(_values), _status,
-            Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+    private void Stamp(string[] keys)
+    {
+        long now = Environment.TickCount64;
+        foreach (string key in keys)
+            if (_values.GetValueOrDefault(key).HasValue) _times[key] = now;
+    }
+
+    private SensorFrame Snapshot(SamplingPlan plan, long started)
+    {
+        if (_snapshot == null)
+        {
+            _snapshot = new(_values);
+            foreach (var (key, value) in _values)
+                if (value.HasValue && !float.IsFinite(value.Value)) _snapshot[key] = null;
+            _publishedTimes = new(_times);
+        }
+        return new SensorFrame(plan, Environment.TickCount64, _snapshot, _status,
+            Stopwatch.GetElapsedTime(started).TotalMilliseconds) { Times = _publishedTimes, VramGb = _vramGb };
+    }
 
     private void Bind(SamplingPlan plan)
     {
@@ -203,7 +268,7 @@ internal sealed class HardwareValueProvider : IDisposable
         _snapshot = null;
         _gpuNative = false;
         _cpuKeys = plan.SensorKeys.Where(k => k is "CPU.Temp" or "CPU.Power" or "CPU.Clock" or "CPU.Platform").ToArray();
-        _gpuKeys = plan.SensorKeys.Where(k => k.StartsWith("GPU.", StringComparison.Ordinal)).ToArray();
+        _gpuKeys = plan.GpuKeys;
         _boardKeys = plan.Keys.Where(k => k == "MOBO.Temp").ToArray();
         _batteryKeys = plan.SensorKeys.Where(k => k.StartsWith("BAT.", StringComparison.Ordinal)).ToArray();
         _diskKeys = plan.Keys.Where(k => k.StartsWith("DISK.", StringComparison.Ordinal)).ToArray();
@@ -223,14 +288,14 @@ internal sealed class HardwareValueProvider : IDisposable
         // Some groups expose sensors only after the first read. A faulty
         // battery or board must not prevent the other groups from opening.
         try { if (_batteryKeys.Length > 0) UpdateHardware(HardwareType.Battery); }
-        catch (Exception ex) { Debug.WriteLine(ex); }
+        catch (Exception ex) { Diagnostics.Report("硬件采集", ex); }
         try
         {
             if (_boardKeys.Length > 0 || _fans.Length > 0)
                 foreach (var hw in _computer.Hardware.Where(hw => hw.HardwareType == HardwareType.Motherboard))
                     UpdateBranch(hw);
         }
-        catch (Exception ex) { Debug.WriteLine(ex); }
+        catch (Exception ex) { Diagnostics.Report("硬件采集", ex); }
 
         CacheSensors(plan);
         _nextCpu = _nextGpu = _nextBoard = _nextBattery = _nextDisk = _nextFans = 0;
@@ -243,12 +308,32 @@ internal sealed class HardwareValueProvider : IDisposable
         _map.Rebuild(_computer, plan.Config);
         _probeGpu = true;
         _disk.Bind(_computer, plan.Config);
-        var gpuName = _map.CachedGpu?.Name ?? "";
-        if (gpuName != _status.Gpu) Settings.DetectedGpuVramTotalGB = 0;
-        _status = new SensorStatus(true, PawnIo.IsInstalled, gpuName, _disk.SelectedName,
-            HardwareScanner.ListAllGpuOptions(_computer),
-            _computer.Hardware.Where(h => h.HardwareType == HardwareType.Storage).Select(h => h.Name).Distinct().ToArray(),
-            IsNvidia: _map.CachedGpu?.HardwareType == HardwareType.GpuNvidia, IsDiscrete: _map.SelectedDiscrete);
+        var gpus = _computer.Hardware.Where(HardwareScanner.IsGpuHardware).ToArray();
+        var options = HardwareScanner.Options(gpus);
+        int gpu = Array.IndexOf(gpus, _map.CachedGpu);
+        int other = Array.IndexOf(gpus, _map.OtherDiscreteGpu);
+        var next = new SensorStatus(true, PawnIo.IsInstalled, _map.CachedGpu?.Name ?? "", _disk.SelectedName,
+            options, _disk.Options, IsNvidia: _map.CachedGpu?.HardwareType == HardwareType.GpuNvidia,
+            IsDiscrete: _map.SelectedDiscrete)
+        {
+            Elevated = _elevated,
+            GpuId = gpu >= 0 ? options[gpu].Value : "",
+            DiskId = _disk.SelectedId,
+            OtherGpuId = other >= 0 ? options[other].Value : "",
+            OtherGpu = other >= 0 ? options[other].Label : ""
+        };
+        if (_plan != plan || next.GpuIdentity != _status.GpuIdentity || next.DiskIdentity != _status.DiskIdentity ||
+            next.OtherGpuId != _status.OtherGpuId)
+        {
+            _values.Clear();
+            _times.Clear();
+            _snapshot = null;
+            _vramGb = 0;
+            _nextPlatform = _lastCpu = 0;
+            _gpuFailures = 0;
+            _nextGpu = _nextDisk = _nextOtherGpu = _nextBattery = _nextCpu = _nextBoard = _nextFans = 0;
+        }
+        _status = next;
         foreach (var hw in _computer.Hardware) DisableHistory(hw);
     }
 
@@ -283,11 +368,12 @@ internal sealed class HardwareValueProvider : IDisposable
 
     private float? ReadVram()
     {
+        _vramGb = 0;
         float? used = ReadSensor("GPU.VRAM.Used"), total = ReadSensor("GPU.VRAM.Total");
         if (total is > 0 && used is >= 0 && used <= total)
         {
             // LHM SmallData is MiB. Some external providers supply bytes.
-            Settings.DetectedGpuVramTotalGB = total.Value / (total > 10485760 ? 1073741824f : 1024f);
+            _vramGb = total.Value / (total > 10485760 ? 1073741824f : 1024f);
             return used / total * 100f;
         }
         return ReadSensor("GPU.VRAM.Load");
@@ -310,7 +396,7 @@ internal sealed class HardwareValueProvider : IDisposable
 
     private void Invalidate(string[] keys, Exception exception)
     {
-        Debug.WriteLine(exception);
+        Diagnostics.Report("传感器 " + keys.FirstOrDefault(), exception);
         foreach (var key in keys) _values[key] = null;
     }
 
@@ -318,7 +404,7 @@ internal sealed class HardwareValueProvider : IDisposable
     {
         _open = false;
         _plan = null;
-        try { _computer.Close(); } catch (Exception ex) { Debug.WriteLine(ex); }
+        try { _computer.Close(); } catch (Exception ex) { Diagnostics.Report("硬件采集", ex); }
         _map.Clear();
     }
 

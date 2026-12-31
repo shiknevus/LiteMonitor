@@ -41,13 +41,11 @@ internal static partial class Program
               MetricUtils.GetState("BAT.Percent", 65, cfg) == MetricUtils.STATE_SAFE, "Inverted battery limits");
         Check(MetricUtils.FormatReading("FAN.1", 0, cfg) == ("0", "RPM") &&
               MetricUtils.FormatReading("FAN.1", null, cfg) == ("—", ""), "Stopped vs disconnected");
-        Settings.DetectedRamTotalGB = 32;
-        Settings.DetectedGpuVramTotalGB = 8;
-        Check(MetricUtils.FormatReading("MEM.Load", 50, cfg) == (16f.ToString("0.0"), "GB"), "RAM capacity");
-        Check(MetricUtils.FormatReading("GPU.VRAM", 50, cfg) == (4f.ToString("0.00"), "GB"), "VRAM capacity");
+        Check(MetricUtils.FormatReading("MEM.Load", 50, cfg, total: 32) == (16f.ToString("0.0"), "GB"), "RAM capacity");
+        Check(MetricUtils.FormatReading("GPU.VRAM", 50, cfg, total: 8) == (4f.ToString("0.00"), "GB"), "VRAM capacity");
         cfg.MemoryDisplayMode = 0;
-        Check(MetricUtils.FormatReading("GPU.VRAM", 50, cfg) == ("50", "%"), "VRAM percentage");
-        Check(MetricUtils.FormatReading("MEM.Load", 50, cfg).Unit == "GB" &&
+        Check(MetricUtils.FormatReading("GPU.VRAM", 50, cfg, total: 8) == ("50", "%"), "VRAM percentage");
+        Check(MetricUtils.FormatReading("MEM.Load", 50, cfg, total: 32).Unit == "GB" &&
             MetricUtils.FormatReading("MEM.Percent", 50, cfg) == (50f.ToString("0.0"), "%"), "Independent RAM capacity and percent");
         Check(MetricUtils.GetState("MEM.Percent", 91, cfg) == MetricUtils.STATE_CRIT, "RAM percent threshold");
         var legacyRam = new Settings { MemoryDisplayMode = 0,
@@ -85,14 +83,30 @@ internal static partial class Program
         Check(motion.Value == 1, "Disabled animation is immediate");
 
         var history = new MetricHistory();
+        Check(history.Nearest(0, 1) == null, "Empty chart has no selection");
         history.Push(0, null);
         Check(history.Summary() == null, "No data is not zero");
         for (int i = 1; i <= 900; i++) history.Push(i * 100, i);
         Check(history.Count == 601 && history[0].Time == 30000 && history[600].Time == 90000, "60 second time window");
-        Check(history.Summary() == (300f, 900f, 600f), "Bounded history summary");
+        Check(history.Summary() == (300f, 900f, 599.5f), "Time-weighted left-held readings over a bounded minute");
+        Check(history.Nearest(30000, 0)?.Value == 300 && history.Nearest(90000, 0)?.Value == 900 &&
+            history.Nearest(60047, 0)?.Value == 600 && history.Nearest(60052, 0)?.Value == 601,
+            "Cursor finds the nearest timestamp after the history ring wraps");
         history.Push(151000, float.NaN);
         history.Push(151100, 9);
         Check(history.Summary() == (9f, 9f, 9f), "Ignore gaps after resume");
+        Check(history.Nearest(151000, 1) == null && history.Nearest(151100, 0)?.Value == 9 &&
+            history.Nearest(150800, 5) == null, "No cursor reading on a missing sample or before startup");
+        var irregular = new MetricHistory();
+        irregular.Push(0, 0, 100);
+        irregular.Push(100, 1, 100);
+        irregular.Push(900, 2, 1000);
+        irregular.Push(10000, 3, 1000);
+        Check(irregular.Nearest(325, 1)?.Value == 1 && irregular.Nearest(700, 1)?.Value == 2 &&
+            irregular.Nearest(5000, 10) == null && irregular.Nearest(9995, 10)?.Value == 3,
+            "Variable cadence uses time, and only real samples are selectable next to gaps");
+        irregular.Push(10000, 4, 1000);
+        Check(irregular.Nearest(10000, 0)?.Value == 4, "Latest observation wins at identical timestamps");
     }
 
     private static void PowerTests()
